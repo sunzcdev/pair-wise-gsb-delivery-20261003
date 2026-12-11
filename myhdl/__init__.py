@@ -176,6 +176,13 @@ from .conversion import toVHDL
 
 from ._tristate import Tristate
 
+from ._lane_search import (lane_search, lane_search_comb,
+                           make_lane_search_signals,
+                           make_lane_search_comb_signals,
+                           lane_field_widths,
+                           SEARCH_IDLE, SEARCH_FOUND,
+                           SEARCH_LIMIT, SEARCH_EMPTY)
+
 __all__ = ["bin",
            "concat",
            "intbv",
@@ -211,5 +218,14 @@ __all__ = ["bin",
            "Tristate",
            "OpenPort",
            "HdlClass",
+           "lane_search",
+           "lane_search_comb",
+           "make_lane_search_signals",
+           "make_lane_search_comb_signals",
+           "lane_field_widths",
+           "SEARCH_IDLE",
+           "SEARCH_FOUND",
+           "SEARCH_LIMIT",
+           "SEARCH_EMPTY",
            # "hdlinstances",
            ]
