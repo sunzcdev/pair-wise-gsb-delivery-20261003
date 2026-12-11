@@ -18,7 +18,7 @@ from litex.soc.interconnect import stream
 
 from litejesd204.transport import LiteJESD204BTransportTX, LiteJESD204BTransportRX
 from litejesd204.transport import LiteJESD204BSTPLGenerator, LiteJESD204BSTPLChecker
-from litejesd204.core      import LMFC, phy_clock_domain
+from litejesd204.core      import LMFC, phy_clock_domain, SkewFIFOSnapshot, SkewSnapshotLevels
 from litejesd204.link_204c import LiteJESD204CLinkTX, LiteJESD204CLinkRX
 from litejesd204.link_204c import BlockSync, link_204c_layout
 from litejesd204.transport import lane_data_width_error
@@ -299,7 +299,8 @@ class LiteJESD204CCoreRX(Module):
 
 class LiteJESD204CCoreControl(Module, AutoCSR):
     # sys_clk_freq: unused, kept (optional) for API compatibility.
-    def __init__(self, core, sys_clk_freq=None, default_enable=0, default_stpl_enable=0):
+    def __init__(self, core, sys_clk_freq=None, default_enable=0, default_stpl_enable=0,
+        with_skew_snapshot = False):
         self.control = CSRStorage(fields=[
             CSRField("enable", size=1, values=[
                 ("``0b0``", "JESD core disabled."),
@@ -337,6 +338,17 @@ class LiteJESD204CCoreControl(Module, AutoCSR):
             CSRField("state",     size=8, offset=0, description="EMB FSM state of lanes 0-3, 2-bit per lane: 0=INIT, 1=HUNT, 2=LOCK (``RX only``, reads 0 on a TX core)."),
             CSRField("eomb_seen", size=8, offset=8, description="Per-lane sticky EoMB-detected flag (``RX only``, reads 0 on a TX core)."),
         ])
+        # Optional deep-buffer Skew FIFO snapshot (opt-in, RX only): a software arm latches every
+        # lane's full level in one jesd clock and the words cross as one consistent snapshot.
+        if with_skew_snapshot and hasattr(core, "skew_fifos"):
+            self.skew_snap_arm = CSRStorage(description="Arm a snapshot: the 0 to 1 edge captures every per-lane Skew FIFO level in one jesd clock; write 0 before arming again (``RX only``).")
+            self.skew_snap_gen = CSRStatus(8, description="Snapshot generation tag, incremented on every capture; software checks it is stable and equal across the words of one read (``RX only``).")
+            self.skew_snap_cap = CSRStatus(32, description="Snapshot geometry: number of configured lanes in bits [7:0], bits per lane in [15:8], saturated-level marker in [23:16], invalid-lane marker in [31:24] (``RX only``).")
+            self.skew_snap_levels = SkewSnapshotLevels()
+            for n in range(4):
+                reg = CSRStatus(32, name=f"level{n}",
+                    description=f"Snapshot Skew FIFO levels, lanes {2*n} and {2*n + 1}, 16-bit per lane, lower lane in bits [15:0]; the invalid marker marks an unconfigured lane (``RX only``).")
+                setattr(self.skew_snap_levels, f"level{n}", reg)
 
         # # #
 
@@ -374,3 +386,27 @@ class LiteJESD204CCoreControl(Module, AutoCSR):
                 self.crc_errors_cdc.i.eq(crc_errors),
                 self.crc_errors.status.eq(self.crc_errors_cdc.o),
             ]
+            if with_skew_snapshot:
+                # One jesd-domain capture for every lane; unconfigured lanes are marked invalid.
+                levels = [fifo.level for fifo in core.skew_fifos[:8]]
+                depths = [getattr(fifo, "depth", len(fifo.level) - 1) for fifo in core.skew_fifos[:8]]
+                self.submodules.skew_snapshot = snapshot = SkewFIFOSnapshot(levels, depths)
+                self.comb += snapshot.arm.eq(self.skew_snap_arm.storage)
+                nlanes = len(core.skew_fifos[:8])
+                self.comb += self.skew_snap_cap.status.eq(Cat(
+                    C(nlanes, 8), C(16, 8), C(snapshot.saturated, 8), C(snapshot.invalid, 8)))
+                # Generation tag and the packed levels cross the clock domains as whole words, so
+                # the words software reads together all come from the same captured window.
+                self.submodules.snap_gen_cdc = BusSynchronizer(len(snapshot.gen), "jesd", "sys")
+                self.comb += [
+                    self.snap_gen_cdc.i.eq(snapshot.gen),
+                    self.skew_snap_gen.status.eq(self.snap_gen_cdc.o),
+                ]
+                for n in range(4):
+                    reg  = getattr(self.skew_snap_levels, f"level{n}")
+                    cdc  = BusSynchronizer(32, "jesd", "sys")
+                    self.submodules += cdc
+                    self.comb += [
+                        cdc.i.eq(snapshot.packed[32*n:32*(n + 1)]),
+                        reg.status.eq(cdc.o),
+                    ]

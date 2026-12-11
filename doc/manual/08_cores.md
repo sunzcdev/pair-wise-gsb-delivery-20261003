@@ -187,6 +187,7 @@ self.jesd_rx_control = LiteJESD204BCoreControl(self.jesd_rx, sys_clk_freq,
     default_ilas_check_disable = 0, # control.ilas_check_disable at reset.
     default_stpl_enable        = 0, # stpl_enable at reset.
     with_lane_status           = True, # RX only: per-lane registers.
+    with_skew_snapshot         = True, # RX only: deep-buffer level snapshot.
 )
 ```
 
@@ -200,6 +201,10 @@ self.jesd_rx_control = LiteJESD204BCoreControl(self.jesd_rx, sys_clk_freq,
 | `skew_levels` | B RX | FIFO levels of lanes 0 to 3, 8 bits each |
 | `skew_overflows` | B RX | Sticky overflow flags of lanes 0 to 7 |
 | `lane_align` | B RX | Byte alignment of lanes 0 to 3, sticky realign flags |
+| `skew_snap_arm` | B/C RX | Write 1 to capture one atomic level snapshot |
+| `skew_snap_gen` | B/C RX | Snapshot generation tag, one per capture |
+| `skew_snap_cap` | B/C RX | Snapshot geometry: lane count, width and markers |
+| `skew_snap_levels` (`level0` … `level3`) | B/C RX | Snapshot levels, two 16-bit lanes per word, lanes 0 to 7 |
 | `lane_status` | C | `sh_lock` and `emb_lock` of lanes 0 to 7 |
 | `crc_errors` | C | CRC-12 errors of all lanes, accumulated |
 | `emb_debug` | C | Lock state of lanes 0 to 3, sticky end-of-multiblock seen |
@@ -211,6 +216,20 @@ such as `jesd_rx_control_status`. [Register reference](#registers) lists every f
 The flags and levels cross to `sys` through `MultiReg` synchronizers. The 32-bit counters,
 `stpl_errors` and `crc_errors`, cross with a `BusSynchronizer` handshake: a read returns a value
 the counter had a few clocks earlier, never a mix of two values.
+
+The compact reads are enough for shallow buffers, but a deep Skew FIFO level does not fit them:
+257 and 513 both read back as 1 in an 8-bit field, and `status.skew_fifo` reports lane 0 only.
+With `with_skew_snapshot=True`, an RX control adds an atomic snapshot of every lane's full level.
+Software writes `skew_snap_arm`, which latches all the levels in a single `jesd` clock; the level
+words and the `skew_snap_gen` tag then cross to `sys` with `BusSynchronizer` handshakes. Software
+arms once, waits for `skew_snap_gen` to be stable, and reads the words: the tag proves they all
+come from the same captured window, so a lane advancing between two reads can never be stitched
+into an occupancy that never existed. The snapshot is held until the next arm, so the last result
+stays readable while another lane is stalled. A level at or above the FIFO depth reads as the
+saturated marker and an unconfigured lane as the invalid marker (the geometry in `skew_snap_cap`
+gives both values and the configured lane count), so an unconfigured lane is distinct from an
+empty one (level 0). The snapshot covers lanes 0 to 7 in four 32-bit words and adds no recording
+resource per batch: the same registers hold every capture.
 
 A TX control module creates the same registers as an RX one, so the register map does not depend
 on the direction. The RX only fields and registers read 0 on a TX core, and
@@ -224,7 +243,8 @@ reference](#registers)).
 
 - **Lane coverage.** The per-lane registers cover lanes 0 to 3 or 0 to 7 as the table shows; the
   8-bit fields of `skew_levels` can be narrower than a FIFO level, unlike the 16-bit `skew_fifo`
-  field of `status`.
+  field of `status`. For a deep buffer use the 16-bit per-lane snapshot (`with_skew_snapshot`),
+  which covers lanes 0 to 7 and reports a saturated marker instead of wrapping.
 
 Each item is listed with its workaround in [Known issues](#debug-known-issues).
 

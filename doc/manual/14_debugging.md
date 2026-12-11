@@ -75,7 +75,9 @@ the link start-up is in [JESD204 in a nutshell](#jesd204-primer).
 | 9 | Data | `stpl_enable`, `stpl_errors` | Error count 0 |
 
 Steps 7 and 8 need the RX control built with `with_lane_status=True`; without it, the `skew_fifo`
-field of `status` gives the level of lane 0 only. A TX core shows nothing for steps 3, 4, 7 and
+field of `status` gives the level of lane 0 only. For a deep Skew FIFO, whose level the 8-bit
+`skew_levels` field wraps, build with `with_skew_snapshot=True` and read the atomic snapshot. A TX
+core shows nothing for steps 3, 4, 7 and
 8: the converter does the receiving, and its own status registers, read over its SPI port, give
 the same information on its side.
 
@@ -141,6 +143,7 @@ of that lane, in link clocks, against the others.
 | Register | Healthy | Unhealthy, and why |
 |---------------------------|---------------------------------|-------------------------------------------------|
 | `skew_levels` | Constant while running | A level that changes: a lane that restarts or slips |
+| `skew_snap_levels` | Same window tag (`skew_snap_gen`) on every word, full 16-bit levels | A level that grows towards the saturated marker: a lane the others are not catching up |
 | `skew_overflows` | All 0 | A lane finished its ILAS more than four multiframes before the release |
 | `lane_align` (bits 0-7) | Same alignment at each start | Changing alignment: comma alignment of the PHY |
 | `lane_align` (bits 8-11) | All 0 | /R/ seen at another octet position after lock: bit errors or a slip |
@@ -274,7 +277,7 @@ open issue where a fix is discussed.
 | RX error reporting | No SYNC~ error report, no /A/ check, no disparity or code counters | Use the converter's status and the STPL |
 | STPL values | The core's own pattern, not the standard test patterns | Check against a LiteJESD204 TX only |
 | Lane status width | 204B: levels and alignment of lanes 0-3, overflows of lanes 0-7; 204C: `emb_debug` of lanes 0-3 | Probe the other lanes with LiteScope |
-| `skew_levels`, 8 bits per lane | 204B: levels of 256 or more wrap, with F*K/4 of 64 link clocks or more | Read lane 0 in the 16-bit `skew_fifo` field of `status`, probe the other lanes; issue #31 |
+| `skew_levels`, 8 bits per lane | 204B: levels of 256 or more wrap, with F*K/4 of 64 link clocks or more | Build the RX control with `with_skew_snapshot=True`: the 16-bit per-lane snapshot reads the full levels of lanes 0-7 in one atomic window, or read lane 0 in the 16-bit `skew_fifo` field of `status`; issue #31 |
 
 The nibbles row follows from the settings: the core counts the nibbles of a sample with
 `ceil(np//4)` and the octets per frame with an integer division. A frame whose nibbles do not

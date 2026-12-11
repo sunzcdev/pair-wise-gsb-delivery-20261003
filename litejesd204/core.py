@@ -6,7 +6,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 from migen import *
-from migen.genlib.cdc import MultiReg, BusSynchronizer
+from migen.genlib.cdc import MultiReg, BusSynchronizer, PulseSynchronizer
 from migen.genlib.fifo import SyncFIFO
 
 from litex.gen import *
@@ -148,6 +148,76 @@ class LMFC(Module):
             )
         ]
         self.comb += self.zero.eq(self.count == 0)
+
+# Skew FIFO Snapshot -------------------------------------------------------------------------------
+
+class SkewSnapshotLevels(Module, AutoCSR):
+    """Container for the packed snapshot level words so AutoCSR discovers them as one register
+    group (``skew_snap_levels_level0`` ... ``level3``)."""
+    pass
+
+
+class SkewFIFOSnapshot(Module):
+    """Atomic snapshot of the per-lane Skew FIFO levels, captured in the ``jesd`` domain.
+
+    The compact status registers report one lane only, or each lane in a few bits that wrap for the
+    deep buffers (a level of 257 or 513 both reads back as 1). This module latches every lane's
+    full level in a single ``jesd`` clock on a software ``arm`` pulse, so the words software later
+    reads all belong to one instant: a lane that keeps advancing between two reads can never be
+    stitched into an occupancy that never existed. The snapshot is held until the next arm, so the
+    last published result stays readable while another lane is stalled.
+
+    Each lane occupies ``level_bits`` of ``packed``; a level at or above the lane's FIFO depth is
+    reported as the ``saturated`` marker and lanes beyond ``nlanes`` read as the ``invalid`` marker,
+    so an unconfigured lane is distinguishable from an empty one (level 0).
+    """
+    def __init__(self, levels, depths, max_lanes=8, level_bits=16, gen_bits=8):
+        nlanes       = len(levels)
+        self.saturated = (1 << level_bits) - 2
+        self.invalid   = (1 << level_bits) - 1
+        assert nlanes <= max_lanes
+        width        = level_bits*max_lanes
+
+        # sys -> jesd: one pulse per software arm request. Edge-detect in sys so a held level arms
+        # once; software re-arms by writing 0 then 1.
+        self.arm     = Signal()
+        arm_d        = Signal()
+        arm_pulse_sys = Signal()
+        self.sync.sys += arm_d.eq(self.arm)
+        self.comb     += arm_pulse_sys.eq(self.arm & ~arm_d)
+        # jesd domain: the packed snapshot and the generation tag of the current snapshot.
+        self.packed = Signal(width, reset_less=True)
+        self.gen    = Signal(gen_bits, reset_less=True)
+
+        # # #
+
+        arm_pulse = PulseSynchronizer("sys", "jesd")
+        self.submodules.arm_pulse = arm_pulse
+        self.comb += arm_pulse.i.eq(arm_pulse_sys)
+
+        fields = []
+        for n in range(max_lanes):
+            if n < nlanes:
+                level, depth = levels[n], depths[n]
+                # Saturate at the real FIFO depth so a level that does not fit reads as a bounded,
+                # distinct state instead of wrapping; empty (0) stays a normal, readable level.
+                capped  = Signal(level_bits)
+                latched = Signal(level_bits, reset_less=True)
+                self.comb += [
+                    If(level >= depth,
+                        capped.eq(self.saturated)
+                    ).Else(
+                        capped.eq(level)
+                    )
+                ]
+                # Registered snapshot: latch on the arm pulse, hold the last window otherwise.
+                self.sync.jesd += If(arm_pulse.o, latched.eq(capped))
+                fields.append(latched)
+            else:
+                # An unconfigured lane keeps the invalid marker and never looks empty or full.
+                fields.append(Signal(level_bits, reset=self.invalid))
+        self.comb += self.packed.eq(Cat(*fields))
+        self.sync.jesd += If(arm_pulse.o, self.gen.eq(self.gen + 1))
 
 # Core TX ------------------------------------------------------------------------------------------
 
@@ -401,7 +471,7 @@ class LiteJESD204BCoreRX(Module):
 class LiteJESD204BCoreControl(Module, AutoCSR):
     # sys_clk_freq: unused, kept (optional) for API compatibility.
     def __init__(self, core, sys_clk_freq=None, default_enable=0, default_ilas_check_disable=0, default_stpl_enable=0,
-        with_lane_status = False):
+        with_lane_status = False, with_skew_snapshot = False):
         self.control = CSRStorage(fields=[
             CSRField("enable", size=1, values=[
                 ("``0b0``", "JESD core disabled."),
@@ -442,6 +512,18 @@ class LiteJESD204BCoreControl(Module, AutoCSR):
             self.skew_overflows = CSRStatus(8,  description="Per-lane sticky Skew FIFO overflow flags, cleared on link resync (``RX only``).")
             self.lane_align     = CSRStatus(16, description="Per-lane byte alignment in bits [7:0] (2-bit per lane) and sticky realign flags in bits [11:8], cleared on link resync (``RX only``).")
 
+        # Optional deep-buffer Skew FIFO snapshot (opt-in, RX only): a software arm latches every
+        # lane's full level in one jesd clock and the words cross as one consistent snapshot.
+        if with_skew_snapshot and hasattr(core, "skew_fifos"):
+            self.skew_snap_arm = CSRStorage(description="Arm a snapshot: the 0 to 1 edge captures every per-lane Skew FIFO level in one jesd clock; write 0 before arming again (``RX only``).")
+            self.skew_snap_gen = CSRStatus(8, description="Snapshot generation tag, incremented on every capture; software checks it is stable and equal across the words of one read (``RX only``).")
+            self.skew_snap_cap = CSRStatus(32, description="Snapshot geometry: number of configured lanes in bits [7:0], bits per lane in [15:8], saturated-level marker in [23:16], invalid-lane marker in [31:24] (``RX only``).")
+            self.skew_snap_levels = SkewSnapshotLevels()
+            for n in range(4):
+                reg = CSRStatus(32, name=f"level{n}",
+                    description=f"Snapshot Skew FIFO levels, lanes {2*n} and {2*n + 1}, 16-bit per lane, lower lane in bits [15:0]; the invalid marker marks an unconfigured lane (``RX only``).")
+                setattr(self.skew_snap_levels, f"level{n}", reg)
+
         # # #
 
         self.specials += [
@@ -470,5 +552,29 @@ class LiteJESD204BCoreControl(Module, AutoCSR):
                     self.specials += MultiReg(alignment, self.lane_align.status[2*n:2*(n + 1)])
                 for n, realign in enumerate(core.lane_realigns[:4]):
                     self.specials += MultiReg(realign, self.lane_align.status[8 + n])
+            if with_skew_snapshot:
+                # One jesd-domain capture for every lane; unconfigured lanes are marked invalid.
+                levels = [fifo.level for fifo in core.skew_fifos[:8]]
+                depths = [getattr(fifo, "depth", len(fifo.level) - 1) for fifo in core.skew_fifos[:8]]
+                self.submodules.skew_snapshot = snapshot = SkewFIFOSnapshot(levels, depths)
+                self.comb += snapshot.arm.eq(self.skew_snap_arm.storage)
+                nlanes = len(core.skew_fifos[:8])
+                self.comb += self.skew_snap_cap.status.eq(Cat(
+                    C(nlanes, 8), C(16, 8), C(snapshot.saturated, 8), C(snapshot.invalid, 8)))
+                # Generation tag and the packed levels cross the clock domains as whole words, so
+                # the words software reads together all come from the same captured window.
+                self.submodules.snap_gen_cdc = BusSynchronizer(len(snapshot.gen), "jesd", "sys")
+                self.comb += [
+                    self.snap_gen_cdc.i.eq(snapshot.gen),
+                    self.skew_snap_gen.status.eq(self.snap_gen_cdc.o),
+                ]
+                for n in range(4):
+                    reg  = getattr(self.skew_snap_levels, f"level{n}")
+                    cdc  = BusSynchronizer(32, "jesd", "sys")
+                    self.submodules += cdc
+                    self.comb += [
+                        cdc.i.eq(snapshot.packed[32*n:32*(n + 1)]),
+                        reg.status.eq(cdc.o),
+                    ]
         if hasattr(core, "ilas_check"):
             self.comb += core.ilas_check.eq(~self.control.fields.ilas_check_disable)

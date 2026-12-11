@@ -107,10 +107,13 @@ as its first argument.
 | Both | `default_stpl_enable` | `0` | Reset value of `stpl_enable` |
 | 204B | `default_ilas_check_disable` | `0` | Reset value of the ILAS check disable field |
 | 204B | `with_lane_status` | `False` | Adds the lane status registers (RX) |
+| Both | `with_skew_snapshot` | `False` | Adds the atomic Skew FIFO level snapshot registers (RX) |
 
 "Both" stands for `LiteJESD204BCoreControl` and `LiteJESD204CCoreControl`, "204B" for the first
 only. The ILAS check disable field also resets to 1 when the RX core is built with
-`ilas_check=False`. The lane status registers are `skew_levels`, `skew_overflows` and `lane_align`. With
+`ilas_check=False`. The lane status registers are `skew_levels`, `skew_overflows` and `lane_align`.
+The snapshot registers are `skew_snap_arm`, `skew_snap_gen`, `skew_snap_cap` and
+`skew_snap_levels_level0` … `level3` ([Control modules](#cores-control)). With
 `default_enable=1`, the core starts after reset without software.
 
 ## Constants of the link layers {#opt-link}
