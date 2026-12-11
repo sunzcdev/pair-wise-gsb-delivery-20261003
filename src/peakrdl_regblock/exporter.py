@@ -19,6 +19,7 @@ from .hwif import Hwif
 from .write_buffering import WriteBuffering
 from .read_buffering import ReadBuffering
 from .external_acks import ExternalWriteAckGenerator, ExternalReadAckGenerator
+from .external_access import ExternalAccessTracker
 from .parity import ParityErrorReduceGenerator
 from .sv_int import SVInt
 
@@ -35,6 +36,7 @@ class RegblockExporter:
     write_buffering: WriteBuffering
     read_buffering: ReadBuffering
     dereferencer: Dereferencer
+    external_access: ExternalAccessTracker
     ds: 'DesignState'
 
     def __init__(self, **kwargs: Any) -> None:
@@ -160,6 +162,7 @@ class RegblockExporter:
         self.dereferencer = Dereferencer(self)
         ext_write_acks = ExternalWriteAckGenerator(self)
         ext_read_acks = ExternalReadAckGenerator(self)
+        self.external_access = ExternalAccessTracker(self)
         parity = ParityErrorReduceGenerator(self)
 
         # Validate that there are no unsupported constructs
@@ -181,6 +184,7 @@ class RegblockExporter:
             "readback_implementation": self.readback.get_implementation(),
             "ext_write_acks": ext_write_acks,
             "ext_read_acks": ext_read_acks,
+            "ext_access": self.external_access,
             "parity": parity,
             "get_always_ff_event": self.dereferencer.get_always_ff_event,
             "ds": self.ds,
@@ -237,6 +241,17 @@ class RegblockExporter:
         # CPU interface ports
         groups.append(self.cpuif.port_declaration)
 
+        # External access status outputs
+        if self.ds.has_external_addressable:
+            ext_status = [
+                "output logic external_access_pending",
+                f"output logic [{self.external_access.count - 1}:0] external_access_target",
+                "output logic external_access_is_wr",
+                f"output logic [{self.cpuif.addr_width - 1}:0] external_access_addr",
+                f"output logic [{self.cpuif.data_width_bytes - 1}:0] external_access_byteen",
+            ]
+            groups.append(",\n".join(ext_status))
+
         if self.hwif.has_input_struct or self.hwif.has_output_struct:
             groups.append(self.hwif.port_declaration)
 
@@ -284,6 +299,11 @@ class DesignState:
         #------------------------
         self.cpuif_data_width = 0
 
+        # True if any registers were found that are not nested inside an
+        # external block. (External registers are included since they are
+        # decoded by the main readback path)
+        self.has_regs = False
+
         # Collections of signals that were actually referenced by the design
         self.in_hier_signal_paths = set() # type: Set[str]
         self.out_of_hier_signals = OrderedDict() # type: OrderedDict[str, SignalNode]
@@ -304,17 +324,19 @@ class DesignState:
         DesignScanner(self).do_scan()
 
         if self.cpuif_data_width == 0:
-            # Scanner did not find any registers in the design being exported,
-            # so the width is not known.
+            # Scanner did not find any registers or memories in the design
+            # being exported, so the width is not known.
             # Assume 32-bits
             msg.warning(
-                "Addrmap being exported only contains external components. Unable to infer the CPUIF bus width. Assuming 32-bits.",
+                "Addrmap being exported does not contain any registers or memories. Unable to infer the CPUIF bus width. Assuming 32-bits.",
                 self.top_node.def_src_ref
             )
             self.cpuif_data_width = 32
 
-            # Also, to avoid silly edge cases, disable read fanin retiming since
-            # it has little benefit anyways
+        if not self.has_regs:
+            # Design does not contain any registers that are decoded by the
+            # main readback path. To avoid silly edge cases, disable read fanin
+            # retiming since it has little benefit anyways
             self.retime_read_fanin = False
 
         #------------------------

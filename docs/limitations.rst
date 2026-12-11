@@ -16,6 +16,9 @@ Unaligned Registers
 All address offsets & strides shall be a multiple of the cpuif bus width used. Specifically:
 
 * Bus width is inferred by the maximum accesswidth used in the regblock.
+  External components are considered as well: the ``accesswidth`` of external
+  registers (including registers nested within external blocks) and the
+  ``memwidth`` of external memories also contribute to the inferred bus width.
 * Each component's address and array stride shall be aligned to the bus width.
 
 

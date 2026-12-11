@@ -1,0 +1,12 @@
+addrmap top {
+    reg {
+        field {sw=rw; hw=r;} f[31:0] = 0;
+    } int_reg @ 0x0;
+
+    reg my_reg {
+        regwidth = 64;
+        accesswidth = 64;
+        field {sw=rw; hw=r;} f[63:0] = 0;
+    };
+    external my_reg ext_reg @ 0x8;
+};

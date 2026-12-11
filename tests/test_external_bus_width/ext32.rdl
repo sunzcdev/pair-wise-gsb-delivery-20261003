@@ -1,0 +1,19 @@
+addrmap top {
+    mem ext_mem #(
+        longint SIZE = 0x100
+    ) {
+        memwidth = 32;
+        mementries = SIZE / 4;
+    };
+
+    external ext_mem #(.SIZE(0x40)) mem1 @ 0x0000;
+
+    external addrmap {
+        reg {
+            field {sw=rw; hw=r;} f[31:0] = 0;
+        } r1 @ 0x00;
+        reg {
+            field {sw=rw; hw=r;} f[31:0] = 0;
+        } r2 @ 0x04;
+    } blk @ 0x40;
+};

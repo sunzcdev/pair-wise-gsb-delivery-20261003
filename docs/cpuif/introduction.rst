@@ -13,6 +13,14 @@ The CPU interface bus width is automatically determined from the contents of the
 design being exported. The bus width is equal to the widest ``accesswidth``
 encountered in the design.
 
+External components are considered as well: the ``accesswidth`` of external
+registers (including registers nested within external blocks) and the
+``memwidth`` of external memories also contribute to the inferred bus width.
+This means a regblock that only contains external components will still get a
+bus width that matches the external objects actually in the design. For
+example, if all external objects are 64-bit, the CPU interface will be
+generated with a 64-bit data bus.
+
 
 Addressing
 ^^^^^^^^^^

@@ -1,0 +1,6 @@
+addrmap top {
+    external mem {
+        memwidth = 24;
+        mementries = 4;
+    } mm @ 0x0;
+};

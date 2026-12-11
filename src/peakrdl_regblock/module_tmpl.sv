@@ -149,6 +149,40 @@ module {{ds.module_name}}
             `endif
         end
     end
+
+    //--------------------------------------------------------------------------
+    // External access tracking
+    //--------------------------------------------------------------------------
+    // While an external access is in-flight, its attributes are captured so
+    // that the outstanding access can be traced back to its target, direction
+    // and access width via the external_access_* outputs.
+    logic [{{ext_access.count - 1}}:0] external_access_req_strobe;
+    {{ext_access.get_implementation()|indent}}
+    always_ff {{get_always_ff_event(cpuif.reset)}} begin
+        if({{get_resetsignal(cpuif.reset)}}) begin
+            external_access_pending <= '0;
+            external_access_target <= '0;
+            external_access_is_wr <= '0;
+            external_access_addr <= '0;
+            external_access_byteen <= '0;
+        end else begin
+            if(external_wr_ack | external_rd_ack) begin
+                // External block acknowledged the access.
+                // It is no longer outstanding.
+                external_access_pending <= '0;
+            end
+            if(decoded_req & decoded_req_is_external & ~external_wr_ack & ~external_rd_ack) begin
+                // External access was issued, but has not been acknowledged yet
+                external_access_pending <= '1;
+                external_access_target <= external_access_req_strobe;
+                external_access_is_wr <= decoded_req_is_wr;
+                external_access_addr <= decoded_addr;
+                for(int i=0; i<{{cpuif.data_width_bytes}}; i++) begin
+                    external_access_byteen[i] <= decoded_req_is_wr ? decoded_wr_biten[i*8] : 1'b1;
+                end
+            end
+        end
+    end
 {%- endif %}
 
     // Pass down signals to next stage

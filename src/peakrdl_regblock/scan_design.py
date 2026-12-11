@@ -1,7 +1,9 @@
 from typing import TYPE_CHECKING, Optional
 
 from systemrdl.walker import RDLListener, RDLWalker, WalkerAction
-from systemrdl.node import SignalNode, RegNode
+from systemrdl.node import SignalNode, RegNode, MemNode
+
+from .utils import is_pow2
 
 if TYPE_CHECKING:
     from systemrdl.node import Node, FieldNode, AddressableNode, AddrmapNode
@@ -57,6 +59,12 @@ class DesignScanner(RDLListener):
             )
 
         RDLWalker().walk(self.top_node, self)
+
+        # Walk the design again - this time including the contents of external
+        # components - in order to determine the CPUIF bus width and check that
+        # all width declarations are satisfiable.
+        RDLWalker().walk(self.top_node, BusWidthScanner(self.ds))
+
         if self.msg.had_error:
             self.msg.fatal(
                 "Unable to export due to previous errors"
@@ -87,9 +95,9 @@ class DesignScanner(RDLListener):
                 self.ds.has_external_block = True
 
     def enter_Reg(self, node: 'RegNode') -> None:
-        # The CPUIF's bus width is sized according to the largest accesswidth in the design
-        accesswidth = node.get_property('accesswidth')
-        self.ds.cpuif_data_width = max(self.ds.cpuif_data_width, accesswidth)
+        # Note: This only sees registers that are not nested inside an external
+        # block. Contents of external blocks are skipped by this scanner.
+        self.ds.has_regs = True
 
         if node.get_property('buffer_writes') and not node.external:
             self.ds.has_buffered_write_regs = True
@@ -119,3 +127,53 @@ class DesignScanner(RDLListener):
         encode = node.get_property("encode")
         if encode and encode not in self.ds.user_enums:
             self.ds.user_enums.append(encode)
+
+
+class BusWidthScanner(RDLListener):
+    """
+    Walks the entire design - including the contents of external components -
+    in order to determine the CPU interface's data bus width.
+
+    The bus width is sized according to the largest access granularity that is
+    declared in the design:
+
+    * Registers (internal, external, and registers nested within external
+      blocks): ``accesswidth``
+    * Memories: ``memwidth``
+
+    Also checks that any width declaration that influences the bus width is
+    actually satisfiable by the generated hardware.
+    """
+    def __init__(self, ds:'DesignState') -> None:
+        self.ds = ds
+        self.msg = ds.top_node.env.msg
+
+    def enter_Reg(self, node: 'RegNode') -> None:
+        accesswidth = node.get_property('accesswidth')
+        regwidth = node.get_property('regwidth')
+
+        if (accesswidth > regwidth) or (regwidth % accesswidth != 0):
+            self.msg.error(
+                f"Register '{node.inst_name}' declares an accesswidth of "
+                f"{accesswidth} that is incompatible with its regwidth of "
+                f"{regwidth}. The regblock exporter requires accesswidth to be "
+                "a power-of-2 integer divisor of regwidth.",
+                node.property_src_ref.get('accesswidth', node.inst_src_ref)
+            )
+
+        # The CPUIF's bus width is sized according to the largest accesswidth in the design
+        self.ds.cpuif_data_width = max(self.ds.cpuif_data_width, accesswidth)
+
+    def enter_Mem(self, node: 'MemNode') -> None:
+        memwidth = node.get_property('memwidth')
+
+        if not is_pow2(memwidth) or memwidth < 8:
+            self.msg.error(
+                f"Memory '{node.inst_name}' declares a memwidth of {memwidth} "
+                "that is not supported. The regblock exporter requires memwidth "
+                "to be a power of 2 that is at least 8 bits wide.",
+                node.property_src_ref.get('memwidth', node.inst_src_ref)
+            )
+
+        # Memory entries are accessed using the full CPUIF bus width
+        self.ds.cpuif_data_width = max(self.ds.cpuif_data_width, memwidth)

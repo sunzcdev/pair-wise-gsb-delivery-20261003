@@ -22,6 +22,43 @@ Things you should know
   AXI4-Lite.
 
 
+External Access Status
+----------------------
+Since external components are allowed to have an arbitrarily long response
+latency, an access to an external component may remain outstanding for many
+clock cycles. To make this visible outside of the regblock, the attributes of
+an in-flight external access are presented on the following module outputs
+whenever the design contains external components:
+
+external_access_pending
+    Asserted while an external access is still waiting to be acknowledged by
+    the external component.
+
+external_access_target
+    One-hot vector that identifies which external object the outstanding
+    access targets. Each external register and external block in the design is
+    assigned one bit, ordered by address. The bit mapping is documented in
+    comments next to the generated logic.
+
+external_access_is_wr
+    If ``1``, the outstanding access is a write. Otherwise it is a read.
+
+external_access_addr
+    Address of the outstanding access, relative to the regblock's local
+    addressing.
+
+external_access_byteen
+    Byte-enables of the outstanding access. For write transfers, only the
+    bytes that were declared valid by the CPUIF's write strobes are asserted.
+    Read transfers report all bytes.
+
+These outputs allow a host to distinguish an access that is still waiting on a
+slow external component from other outcomes, such as an access to an unmapped
+address (which completes immediately, optionally with an error response if
+``err_if_bad_addr`` is enabled). Once an access completes, its attributes
+remain visible until the next external access is issued.
+
+
 External Registers
 ------------------
 External registers can be useful if it is necessary to implement a register that

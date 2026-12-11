@@ -50,6 +50,12 @@ class TestValidationErrors(BaseTestCase):
             r"Multi-word registers that have an accesswidth \(16\) that are inconsistent with this regblock's CPU bus width \(32\) are not supported",
         )
 
+    def test_bad_memwidth(self) -> None:
+        self.assert_validate_error(
+            "bad_memwidth.rdl",
+            r"Memory 'mm' declares a memwidth of 24 that is not supported",
+        )
+
     def test_unbuffered_wide_w_fields(self) -> None:
         self.assert_validate_error(
             "unbuffered_wide_fields.rdl",
