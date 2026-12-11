@@ -568,3 +568,422 @@ class AsyncSerialTestCase(TestCase):
         sim.add_testbench(testbench)
         with sim.write_vcd(vcd_file="test.vcd"):
             sim.run()
+
+
+class AsyncSerialRXFIFOSignatureTestCase(TestCase):
+    def test_simple(self):
+        sig = AsyncSerialRXFIFO.Signature(divisor=10, divisor_bits=8, data_widths=(8, 9),
+                                          parity="even", depth=8)
+        self.assertEqual(sig.divisor, 10)
+        self.assertEqual(sig.divisor_bits, 8)
+        self.assertEqual(sig.data_widths, (8, 9))
+        self.assertEqual(sig.parity, Parity.EVEN)
+        self.assertEqual(sig.depth, 8)
+        self.assertEqual(sig.members, Signature({
+            "divisor":      In(unsigned(8), init=10),
+            "data_bits":    In(unsigned(4), init=8),
+            "r_data":       Out(unsigned(9)),
+            "r_data_bits":  Out(unsigned(4)),
+            "r_err":        Out(StructLayout({"frame": 1, "parity": 1})),
+            "r_rdy":        Out(unsigned(1)),
+            "r_en":         In(unsigned(1)),
+            "overflow":     Out(unsigned(1)),
+            "overflow_ack": In(unsigned(1)),
+            "i":            In(unsigned(1), init=1),
+        }).members)
+
+    def test_defaults(self):
+        sig = AsyncSerialRXFIFO.Signature(divisor=10)
+        self.assertEqual(sig.divisor, 10)
+        self.assertEqual(sig.divisor_bits, 4)
+        self.assertEqual(sig.data_widths, (8,))
+        self.assertEqual(sig.parity, Parity.NONE)
+        self.assertEqual(sig.depth, 4)
+
+    def test_eq(self):
+        args = dict(divisor=10, data_widths=(8, 9), parity="even", depth=4)
+        self.assertEqual(AsyncSerialRXFIFO.Signature(**args),
+                         AsyncSerialRXFIFO.Signature(**args))
+        self.assertNotEqual(AsyncSerialRXFIFO.Signature(**args),
+                            AsyncSerialRXFIFO.Signature(divisor=8, data_widths=(8, 9),
+                                                        parity="even", depth=4))
+        self.assertNotEqual(AsyncSerialRXFIFO.Signature(**args),
+                            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(8,),
+                                                        parity="even", depth=4))
+        self.assertNotEqual(AsyncSerialRXFIFO.Signature(**args),
+                            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(8, 9),
+                                                        parity="none", depth=4))
+        self.assertNotEqual(AsyncSerialRXFIFO.Signature(**args),
+                            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(8, 9),
+                                                        parity="even", depth=8))
+
+    def test_wrong_divisor(self):
+        with self.assertRaisesRegex(TypeError,
+                r"Divisor initial value must be an integer greater than or equal to 5, not 4"):
+            AsyncSerialRXFIFO.Signature(divisor=4)
+
+    def test_wrong_data_widths(self):
+        with self.assertRaisesRegex(TypeError, r"non-empty iterable"):
+            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=())
+        with self.assertRaisesRegex(TypeError, r"non-empty iterable"):
+            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(-1,))
+        with self.assertRaisesRegex(TypeError, r"non-empty iterable"):
+            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(9, 8))
+        with self.assertRaisesRegex(TypeError, r"non-empty iterable"):
+            AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(8, 8))
+
+    def test_zero_data_width_supported(self):
+        # Width 0 is legal (a frame of just start + stop bits), matching AsyncSerialRX.
+        sig = AsyncSerialRXFIFO.Signature(divisor=10, data_widths=(0, 8, 9))
+        self.assertEqual(sig.data_widths, (0, 8, 9))
+
+    def test_wrong_depth(self):
+        with self.assertRaisesRegex(TypeError, r"FIFO depth must be a positive integer, not 0"):
+            AsyncSerialRXFIFO.Signature(divisor=10, depth=0)
+
+    def test_wrong_parity(self):
+        with self.assertRaisesRegex(ValueError, r"'foo' is not a valid Parity"):
+            AsyncSerialRXFIFO.Signature(divisor=10, parity="foo")
+
+
+class AsyncSerialRXFIFOTestCase(TestCase):
+    async def _period(self, ctx, dut):
+        await ctx.tick().repeat(ctx.get(dut.divisor))
+
+    def _parity_bit(self, parity, value, width):
+        data = value & ((1 << width) - 1)
+        if parity == "none":
+            return None
+        if parity == "mark":
+            return 1
+        if parity == "space":
+            return 0
+        reduction = bin(data).count("1") & 1
+        return reduction if parity == "even" else 1 - reduction
+
+    def _frame(self, value, width, parity):
+        bits = [0]  # start bit
+        bits += [(value >> k) & 1 for k in range(width)]
+        parity_bit = self._parity_bit(parity, value, width)
+        if parity_bit is not None:
+            bits.append(parity_bit)
+        bits.append(1)  # stop bit
+        return bits
+
+    async def _send(self, ctx, dut, value, width, *, parity="none"):
+        # Standard framing: the testbench changes the line at bit-period boundaries while the
+        # receiver samples each bit at its midpoint. Frames are back-to-back with no idle bit on
+        # the wire: each bit (including the stop bit) is applied before advancing, so the stop bit
+        # of one frame and the start bit of the next are adjacent bit periods at the original
+        # serial rate. A width reconfiguration done by the caller between two ``_send`` calls
+        # therefore takes effect at the next frame's actual start edge.
+        bits = self._frame(value, width, parity)
+        for bit in bits:
+            ctx.set(dut.i, bit)
+            await self._period(ctx, dut)
+        ctx.set(dut.i, 1)
+
+    async def _read_entry(self, ctx, dut):
+        await ctx.tick().until(dut.r_rdy)
+        entry = (ctx.get(dut.r_data), ctx.get(dut.r_data_bits),
+                 ctx.get(dut.r_err.frame), ctx.get(dut.r_err.parity))
+        ctx.set(dut.r_en, 1)
+        await ctx.tick()
+        ctx.set(dut.r_en, 0)
+        return entry
+
+    def _run(self, dut, testbench):
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        with sim.write_vcd(vcd_file="test.vcd"):
+            sim.run()
+
+    def test_9bit_word_keeps_ninth_bit(self):
+        # The report that started it all: a 9-bit word of 346 (0b101011010) must not be folded
+        # down to its low 8 bits (90) with the ninth bit silently treated as a stop bit.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            self.assertFalse(ctx.get(dut.r_rdy))
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual(data, 346)
+            self.assertEqual(width, 9)
+            self.assertFalse(frame_err)
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+        self._run(dut, testbench)
+
+    def test_width_is_owned_at_frame_start(self):
+        # The width sampled at the start bit is held for the whole frame. Changing the width
+        # while a 9-bit frame is in flight cannot truncate it, and the new width only applies to
+        # the frame that starts afterwards.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            # Keep width 9 asserted while the start edge arrives and is sampled, then change the
+            # configuration while the frame is in flight. The latched width stays 9 for the whole
+            # frame; the new width 8 only applies to the frame that starts afterwards.
+            ctx.set(dut.data_bits, 9)
+            ctx.set(dut.i, 0)  # start bit; width 9 is what is latched at the start edge
+            await self._period(ctx, dut)
+            ctx.set(dut.data_bits, 8)  # reconfigure after the frame has started
+            for k in range(9):
+                ctx.set(dut.i, (346 >> k) & 1)
+                await self._period(ctx, dut)
+            ctx.set(dut.i, 1)  # stop bit
+            await self._period(ctx, dut)
+            # The next (8-bit) frame uses the new width.
+            await self._send(ctx, dut, 165, 8)
+
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (346, 9, 0))
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (165, 8, 0))
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+        self._run(dut, testbench)
+
+    def test_8bit_default_keeps_legacy_usage(self):
+        # With the default configuration the receiver behaves like an ordinary 8-bit receiver:
+        # same baud timing, same payload, no extra idle gap.
+        dut = AsyncSerialRXFIFO(divisor=5)
+
+        async def testbench(ctx):
+            await self._send(ctx, dut, 0xA5, 8)
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (0xA5, 8, 0))
+
+        self._run(dut, testbench)
+
+    def test_back_to_back_9bit_and_8bit_no_idle_gap(self):
+        # Adjacent 9-bit and 8-bit frames, with no idle time between them, must each be recovered
+        # with their own value and width. The boundary stays distinguishable.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+            # The previous frame has fully returned to IDLE, so reconfiguring now makes the new
+            # width take effect at the start of the next frame.
+            ctx.set(dut.data_bits, 8)
+            await self._send(ctx, dut, 165, 8)
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 511, 9)
+
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (346, 9))
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (165, 8))
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (511, 9))
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+        self._run(dut, testbench)
+
+    def test_back_to_back_no_idle_gap_on_the_wire(self):
+        # Frames of alternating width back-to-back, with the width already configured before each
+        # start edge, must be received at the original serial rate with no inserted idle bit.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+            ctx.set(dut.data_bits, 8)
+            await self._send(ctx, dut, 165, 8)
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 511, 9)
+
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (346, 9))
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (165, 8))
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (511, 9))
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+        self._run(dut, testbench)
+
+    def test_same_value_trailing_bits_are_distinguishable(self):
+        # Several frames whose stop bits are all "1" and whose payloads keep the line high at the
+        # boundary must not merge. Adjacent equal trailing bits remain attributable per frame.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 0b111111111, 9)  # every data bit and stop bit is 1
+            ctx.set(dut.data_bits, 8)
+            await self._send(ctx, dut, 0b11111111, 8)   # again all ones, one bit narrower
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (0x1FF, 9, 0))
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (0xFF, 8, 0))
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (346, 9, 0))
+
+        self._run(dut, testbench)
+
+    def test_backpressure_and_observable_capacity(self):
+        # While the reader is stopped, completed frames keep filling the FIFO up to its depth,
+        # each with its width attached. The next frame that does not fit is dropped with a sticky
+        # overflow flag; its bits are never used to complete another frame.
+        depth = 4
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9), depth=depth)
+
+        async def testbench(ctx):
+            values = [(0x15A, 9), (0xA5, 8), (0x100, 9), (0x55, 8)]
+            for value, width in values:
+                ctx.set(dut.data_bits, width)
+                await self._send(ctx, dut, value, width)
+            # FIFO is now full; one more frame cannot be delivered.
+            self.assertTrue(ctx.get(dut.r_rdy))
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 0x1FF, 9)
+            self.assertTrue(ctx.get(dut.overflow))
+
+            # The four buffered frames come out in order, value and width still together.
+            for value, width in values:
+                data, got_width, frame_err, _ = await self._read_entry(ctx, dut)
+                self.assertEqual(data, value)
+                self.assertEqual(got_width, width)
+                self.assertFalse(frame_err)
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+            # Clearing the sticky flag, then receiving again, works normally.
+            ctx.set(dut.overflow_ack, 1)
+            await ctx.tick()
+            ctx.set(dut.overflow_ack, 0)
+            self.assertFalse(ctx.get(dut.overflow))
+            ctx.set(dut.data_bits, 8)
+            await self._send(ctx, dut, 165, 8)
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (165, 8, 0))
+
+        self._run(dut, testbench)
+
+    def test_frame_error_is_reported_not_silent(self):
+        # A frame whose stop bit is low is delivered with the frame error flag set, so the
+        # application always has a clue that the frame was malformed.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            bits = self._frame(346, 9, "none")
+            bits[-1] = 0  # corrupt the stop bit
+            for bit in bits:
+                ctx.set(dut.i, bit)
+                await self._period(ctx, dut)
+            ctx.set(dut.i, 1)
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width), (346, 9))
+            self.assertTrue(frame_err)
+
+        self._run(dut, testbench)
+
+    def test_unsupported_width_is_flagged(self):
+        # Requesting a width that is not among the supported ones clamps to the narrowest width
+        # and flags the frame, rather than silently mis-framing the line.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 7)  # not supported
+            await self._send(ctx, dut, 0b11010110101, 11)
+            await ctx.tick().until(dut.r_rdy)
+            self.assertTrue(ctx.get(dut.r_err.frame))
+            self.assertEqual(ctx.get(dut.r_data_bits), 8)
+            ctx.set(dut.r_en, 1)
+            await ctx.tick()
+            ctx.set(dut.r_en, 0)
+
+            # A supported width again produces a clean frame.
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+            data, width, frame_err, _ = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width, frame_err), (346, 9, 0))
+
+        self._run(dut, testbench)
+
+    def test_9bit_parity(self):
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9), parity="even")
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9, parity="even")
+            data, width, frame_err, parity_err = await self._read_entry(ctx, dut)
+            self.assertEqual((data, width), (346, 9))
+            self.assertFalse(frame_err)
+            self.assertFalse(parity_err)
+
+            # A corrupted parity bit is reported on the entry itself.
+            bits = self._frame(346, 9, "even")
+            bits[-2] ^= 1
+            for bit in bits:
+                ctx.set(dut.i, bit)
+                await self._period(ctx, dut)
+            await ctx.tick().until(dut.r_rdy)
+            self.assertTrue(ctx.get(dut.r_err.parity))
+            self.assertFalse(ctx.get(dut.r_err.frame))
+            ctx.set(dut.r_en, 1)
+            await ctx.tick()
+            ctx.set(dut.r_en, 0)
+
+        self._run(dut, testbench)
+
+    def test_result_available_within_two_cycles(self):
+        # A completed frame becomes readable no later than two clock cycles after its last
+        # (stop) bit period.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            bits = self._frame(346, 9, "none")
+            for bit in bits:
+                ctx.set(dut.i, bit)
+                await self._period(ctx, dut)
+            ctx.set(dut.i, 1)
+            # The last wait ended on the cycle the stop bit is sampled (frame completion).
+            for cycles in range(2):
+                if ctx.get(dut.r_rdy):
+                    break
+                await ctx.tick()
+            self.assertTrue(ctx.get(dut.r_rdy))
+            self.assertEqual(ctx.get(dut.r_data), 346)
+            self.assertEqual(ctx.get(dut.r_data_bits), 9)
+
+        self._run(dut, testbench)
+
+    def test_idle_does_not_borrow_bits(self):
+        # After a frame completes, an idle line never causes bits of a later frame to be folded
+        # into the earlier one, regardless of a configuration change during the idle time.
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9))
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 8)
+            await self._send(ctx, dut, 0x5A, 8)
+            # Idle for a while and change the configuration while nothing is arriving.
+            await self._period(ctx, dut)
+            await self._period(ctx, dut)
+            ctx.set(dut.data_bits, 9)
+            await self._send(ctx, dut, 346, 9)
+
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (0x5A, 8))
+            self.assertEqual((await self._read_entry(ctx, dut))[:2], (346, 9))
+            self.assertFalse(ctx.get(dut.r_rdy))
+
+        self._run(dut, testbench)
+
+    def test_pins(self):
+        pins = _DummyPins()
+        dut = AsyncSerialRXFIFO(divisor=5, data_widths=(8, 9), pins=pins)
+
+        async def testbench(ctx):
+            ctx.set(dut.data_bits, 9)
+            bits = self._frame(346, 9, "none")
+            for bit in bits:
+                ctx.set(pins.rx.i, bit)
+                await self._period(ctx, dut)
+            ctx.set(pins.rx.i, 1)
+            await ctx.tick().until(dut.r_rdy)
+            self.assertEqual(ctx.get(dut.r_data), 346)
+            self.assertEqual(ctx.get(dut.r_data_bits), 9)
+
+        self._run(dut, testbench)
