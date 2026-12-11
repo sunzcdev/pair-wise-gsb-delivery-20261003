@@ -267,6 +267,15 @@ class CoreFSM(wiring.Component):
             m_alsru.i_b.eq(self.s_b),
             m_pc.i_addr.eq(m_alsru.o_o),
             m_arb.i_data.eq(m_alsru.o_o),
+            # Every cycle issued by the FSM is an unconditional, granted
+            # operation that must commit into r_o, exactly as before.  The
+            # conditional/cancel/stall gates are exposed at the ALSRU boundary
+            # for conditional moves; the ordinary instruction stream leaves
+            # them deasserted so its timing and arithmetic are unchanged.
+            m_alsru.c_cond  .eq(1),
+            m_alsru.c_en    .eq(1),
+            m_alsru.c_cancel.eq(0),
+            m_alsru.c_stall .eq(0),
         ]
         with m.If(m_dec.o_jcc):
             assert (m_alsru.Op.A.value | m_alsru.Op.ApB.value) == m_alsru.Op.ApB.value

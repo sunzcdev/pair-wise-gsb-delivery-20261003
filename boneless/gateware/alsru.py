@@ -36,6 +36,40 @@ class ALSRU(wiring.Component):
     """ALSRU optimized for 4-LUT architecture with no adder pre-inversion.
 
     On iCE40 with Yosys, ABC, and -relut this synthesizes to the optimal 4n+2+ceil((n-1)/3) LUTs.
+
+    The retained value ``r_o`` is the intermediate result that the next shift
+    instruction rotates (``Op.SLR``), and is the only cycle-carrying state of
+    the unit.  It is committed (replaced by ``o_o``) only in a cycle where
+
+    * the operation is requested and granted (``c_en`` is asserted),
+    * the condition of a conditional operation holds (``c_cond``),
+    * the operation is not cancelled (``c_cancel``), and
+    * the pipeline is not stalled (``c_stall``).
+
+    In every other cycle the last genuinely committed value is retained, so a
+    transient change on ``i_a``/``i_b`` alone can never leak into a later
+    shift.  With the request signals left undriven (``c_en`` low, ``c_cond``
+    high, ``c_cancel``/``c_stall`` low) the unit therefore holds; a caller
+    requests an update by asserting ``c_en``.  Stalls defer a commit instead
+    of performing it (and therefore do not add work history); a cancelled
+    operation never commits, and the other, already committed values are not
+    rolled back by it.
+
+    Three mutually exclusive status outputs make the per-cycle disposition
+    observable, which is what distinguishes a real update whose result happens
+    to equal the retained value from a plain hold, and both from a cancelled
+    conditional operation:
+
+    * ``o_update``: the clock edge of this cycle commits ``o_o`` into ``r_o``
+                    (asserted even when the committed value is unchanged),
+    * ``o_cancel``: a requested conditional operation is cancelled this cycle,
+    * ``o_hold``:   neither of the above; ``r_o`` keeps its previous value
+                    (this includes cycles with no request, where the
+                    condition does not hold, and where the pipeline is
+                    stalled).
+
+    The outputs describe the cycle during which the clock edge commits, i.e.,
+    they are valid before the edge that updates ``r_o``.
     """
 
     # The block diagram of an unit cell is as follows:
@@ -96,6 +130,21 @@ class ALSRU(wiring.Component):
             "o_v":   Out(1), # overflow out
 
             "c_op":  In(self.Op),
+
+            # With no operation granted (``c_en`` low, the default) the unit
+            # only holds the previously committed intermediate value, so that
+            # input activity on ``i_a``/``i_b`` never overwrites it on its own.
+            # A caller that wants an update asserts ``c_en`` together with a
+            # satisfied condition (``c_cond``), and may withdraw it with
+            # ``c_cancel`` or defer it with ``c_stall``.
+            "c_cond":   In(1, init=1), # condition of a conditional operation holds
+            "c_en":     In(1), # operation is requested/granted this cycle
+            "c_cancel": In(1), # requested operation is cancelled
+            "c_stall":  In(1), # pipeline stalled; defer the commit
+
+            "o_update": Out(1), # r_o is committed (a real update) this clock edge
+            "o_hold":   Out(1), # r_o keeps its previous value this clock edge
+            "o_cancel": Out(1), # requested conditional operation is cancelled
 
             "i_h":   In(1), # shift in
             "o_h":   Out(1), # shift out
@@ -161,7 +210,38 @@ class ALSRU(wiring.Component):
         m.d.comb += self.o_z.eq(self.o_o == 0)
         m.d.comb += self.o_s.eq(self.o_o[-1])
 
-        m.d.sync += self.r_o.eq(self.o_o)
+        # Conditional commit of the retained intermediate result.
+        #
+        # A cycle is *active* when an operation is requested (c_en) and the
+        # downstream side is not stalled (c_stall).  Only an active operation
+        # can have an effect: it commits unless it is cancelled or its
+        # condition does not hold.  Every other cycle -- no request, condition
+        # not met, cancelled, or stalled -- simply holds the previously
+        # committed value.  This is what keeps input activity on i_a/i_b alone
+        # from ever overwriting the value the next shift will consume, and it
+        # is why a stall defers an update rather than performing it (so a
+        # stall adds no work history).  While stalled the operation is still
+        # pending, so a concurrent cancel is not reported either: what the
+        # unit would hand over and the selection that goes with it stay
+        # consistent until the stall is released.
+        s_active = Signal()
+        s_commit = Signal()
+        s_cancel = Signal()
+        m.d.comb += [
+            s_active.eq(self.c_en & ~self.c_stall),
+            s_cancel.eq(s_active & self.c_cancel),
+            s_commit.eq(s_active & ~self.c_cancel & self.c_cond),
+        ]
+
+        with m.If(s_commit):
+            m.d.sync += self.r_o.eq(self.o_o)
+        # else: r_o keeps the last genuinely committed value (hold).
+
+        m.d.comb += [
+            self.o_update.eq(s_commit),
+            self.o_cancel.eq(s_cancel),
+            self.o_hold  .eq(~(s_commit | s_cancel)),
+        ]
 
         return m
 
