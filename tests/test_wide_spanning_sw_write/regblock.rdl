@@ -1,0 +1,97 @@
+addrmap top {
+
+    //----------------------------------------------------------------------
+    // 64-bit state word behind a 16-bit bus.
+    //
+    // The single software-writable field spans all four software-accessible
+    // sub-words and is NOT write double-buffered. Each sub-word write must
+    // update only its own slice of the field storage, leaving the other
+    // three slices at their prior (legal) value. This used to be rejected at
+    // export time (10.6.1-f); it is now supported via per-sub-word merge.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 64;
+        accesswidth = 16;
+        default hw = r;
+
+        field {
+            sw = rw;
+        } whole[63:0] = 64'h0123_4567_89AB_CDEF;
+    } wide_rw @ 0x0;
+
+    //----------------------------------------------------------------------
+    // The next valid block starts immediately after the 64-bit word
+    // (byte address 0x8). This independent readable 16-bit register must
+    // keep its own decode strobe & storage, and must never inherit the
+    // wide register's sub-word state when accessing the adjacent boundary.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 16;
+        default sw = rw;
+        default hw = r;
+
+        field {} narrow[15:0] = 16'hBEEF;
+    } after_reg @ 0x8;
+
+    //----------------------------------------------------------------------
+    // A spanning field that intersects only the middle two sub-words.
+    // Sub-word 0 (0x10) and sub-word 3 (0x16) belong to no field and read
+    // as zero.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 64;
+        accesswidth = 16;
+        default hw = r;
+
+        field {
+            sw = rw;
+        } mid[47:16] = 32'h1122_3344;
+    } wide_mid @ 0x10;
+
+    //----------------------------------------------------------------------
+    // A spanning field declared in msb0 bit ordering. Each sub-word window
+    // still maps onto its own slice of the storage value.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 64;
+        accesswidth = 16;
+        default hw = r;
+
+        field {
+            sw = rw;
+        } m[12:34] = 0;
+    } wide_msb0 @ 0x20;
+
+    //----------------------------------------------------------------------
+    // A spanning field modified on-write (write-1-clear). Each sub-word
+    // window only affects its own slice.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 64;
+        accesswidth = 16;
+        default hw = r;
+
+        field {
+            sw = rw;
+            onwrite = woclr;
+        } clr[63:0] = 64'hFFFF_FFFF_FFFF_FFFF;
+    } wide_woclr @ 0x30;
+
+    //----------------------------------------------------------------------
+    // Pre-existing atomic control: write double-buffering collects the four
+    // sub-words and publishes the merged word only when the group
+    // completes. Its semantics coexist with the unbuffered per-sub-word
+    // partial writes above. A bypass read while the group is incomplete
+    // must not observe a partially assembled value.
+    //----------------------------------------------------------------------
+    reg {
+        regwidth = 64;
+        accesswidth = 16;
+        buffer_writes = true;
+        default hw = r;
+
+        field {
+            sw = rw;
+        } atom[63:0] = 64'h0;
+    } wide_buf @ 0x40;
+};

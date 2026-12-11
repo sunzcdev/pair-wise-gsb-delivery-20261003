@@ -1,13 +1,7 @@
 addrmap top {
-    reg {
-        regwidth = 64;
-        accesswidth = 32;
-        field {
-            sw=w;
-            hw=r;
-        } xf[64];
-    } x;
-
+    // A field that spans multiple software-accessible sub-words and is
+    // sw-writable is now supported without write double-buffering. Only the
+    // on-read case below still requires read double-buffering.
     reg {
         regwidth = 64;
         accesswidth = 32;

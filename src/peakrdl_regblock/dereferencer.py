@@ -214,6 +214,13 @@ class Dereferencer:
         """
         return self.address_decode.get_access_strobe(obj, reduce_substrobes)
 
+    def get_subword_strobe(self, obj: Union[RegNode, FieldNode], subword_idx: int) -> str:
+        """
+        Returns the Verilog string that represents the decode strobe for a
+        single sub-word of a wide register
+        """
+        return self.address_decode.get_subword_strobe(obj, subword_idx)
+
     def get_external_block_access_strobe(self, obj: 'AddressableNode') -> str:
         """
         Returns the Verilog string that represents the external block's access strobe

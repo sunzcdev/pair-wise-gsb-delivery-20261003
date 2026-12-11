@@ -37,15 +37,33 @@ class _OnWrite(NextStateConditional):
             return f"{strb} && decoded_req_is_wr"
 
     def get_assignments(self, field: 'FieldNode') -> List[str]:
-        accesswidth = field.parent.get_property("accesswidth")
+        R = self.exp.field_logic.get_storage_identifier(field)
 
-        # Due to 10.6.1-f, it is impossible for a field with an onwrite action to
-        # be split across subwords.
-        # Therefore it is ok to get the subword idx from only one of the bit offsets
+        if self.exp.field_logic.is_field_split_by_subwords(field):
+            # Field spans multiple software-accessible sub-words of a wide,
+            # non-buffered register. Apply the write action independently to
+            # the slice of the field carried by each sub-word, gated by that
+            # sub-word's own strobe. A single-sub-word access therefore updates
+            # only its matching slice while every other slice is left at its
+            # current (legal) value.
+            lines = []
+            for sidx in self.exp.field_logic.get_field_subword_idxs(field):
+                fslice = self.exp.field_logic.get_field_subword_storage_bitslice(field, sidx)
+                D = self.exp.field_logic.get_wr_data(field, sidx)
+                S = self.exp.field_logic.get_wr_biten(field, sidx)
+                sub_strb = self.exp.dereferencer.get_subword_strobe(field, sidx)
+                rhs = self.get_onwrite_rhs(R + fslice, D, S)
+                lines.append(f"if({sub_strb}) begin")
+                lines.append(f"    next_c{fslice} = {rhs};")
+                lines.append("end")
+            lines.append("load_next_c = '1;")
+            return lines
+
+        # Field fits within a single sub-word. The subword idx can be derived
+        # from either bit offset.
+        accesswidth = field.parent.get_property("accesswidth")
         sidx = field.low // accesswidth
 
-        # field does not get split between subwords
-        R = self.exp.field_logic.get_storage_identifier(field)
         D = self.exp.field_logic.get_wr_data(field, sidx)
         S = self.exp.field_logic.get_wr_biten(field, sidx)
         lines = [
@@ -106,6 +124,19 @@ class WriteClear(_OnWrite):
     onwritetype = OnWriteType.wclr
 
     def get_assignments(self, field: 'FieldNode') -> List[str]:
+        if self.exp.field_logic.is_field_split_by_subwords(field):
+            # Clear only the slice of the field carried by each accessed
+            # sub-word. Other slices retain their current value.
+            lines = []
+            for sidx in self.exp.field_logic.get_field_subword_idxs(field):
+                fslice = self.exp.field_logic.get_field_subword_storage_bitslice(field, sidx)
+                sub_strb = self.exp.dereferencer.get_subword_strobe(field, sidx)
+                lines.append(f"if({sub_strb}) begin")
+                lines.append(f"    next_c{fslice} = '0;")
+                lines.append("end")
+            lines.append("load_next_c = '1;")
+            return lines
+
         return [
             "next_c = '0;",
             "load_next_c = '1;",
@@ -116,6 +147,18 @@ class WriteSet(_OnWrite):
     onwritetype = OnWriteType.wset
 
     def get_assignments(self, field: 'FieldNode') -> List[str]:
+        if self.exp.field_logic.is_field_split_by_subwords(field):
+            # Set only the slice of the field carried by each accessed sub-word.
+            lines = []
+            for sidx in self.exp.field_logic.get_field_subword_idxs(field):
+                fslice = self.exp.field_logic.get_field_subword_storage_bitslice(field, sidx)
+                sub_strb = self.exp.dereferencer.get_subword_strobe(field, sidx)
+                lines.append(f"if({sub_strb}) begin")
+                lines.append(f"    next_c{fslice} = '1;")
+                lines.append("end")
+            lines.append("load_next_c = '1;")
+            return lines
+
         return [
             "next_c = '1;",
             "load_next_c = '1;",

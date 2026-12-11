@@ -51,3 +51,26 @@ For example:
         regwidth = 32;
         accesswidth = 8;
     } bad_reg @ 0x14; // NOT OK. accesswidth conflicts with cpuif width
+
+
+Wide Registers & Fields Spanning Sub-words
+------------------------------------------
+A "wide" register has ``accesswidth < regwidth`` and is accessed as a series of
+software-accessible sub-words. The address of each sub-word is the register's
+base address plus the sub-word's byte offset; they are decoded independently
+and in the normal low-to-high byte order.
+
+A field is permitted to span multiple sub-words. Two cases are distinguished:
+
+*   **Software-writable, non-buffered.** Each sub-word write is applied only to
+    the slice of the field carried by that sub-word. The other slices, any
+    unwritten sub-words, and any immediately adjacent register retain their
+    prior (legal) content. This makes partial, sub-word-at-a-time updates safe.
+    If entire-word atomicity is required, enable write double-buffering (see
+    :doc:`udps/write_buffering`), which holds the individual sub-word writes
+    until the group completes.
+
+*   **Modified on-read.** A field that uses ``onread`` actions and spans
+    multiple sub-words requires read double-buffering, otherwise a multi-
+    sub-word read cannot observe a consistent value. This is still reported as
+    an error.

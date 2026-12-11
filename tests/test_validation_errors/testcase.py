@@ -50,14 +50,6 @@ class TestValidationErrors(BaseTestCase):
             r"Multi-word registers that have an accesswidth \(16\) that are inconsistent with this regblock's CPU bus width \(32\) are not supported",
         )
 
-    def test_unbuffered_wide_w_fields(self) -> None:
-        self.assert_validate_error(
-            "unbuffered_wide_fields.rdl",
-            "Software-writable field 'xf' shall not span"
-            " multiple software-accessible subwords. Consider enabling"
-            " write double-buffering",
-        )
-
     def test_unbuffered_wide_r_fields(self) -> None:
         self.assert_validate_error(
             "unbuffered_wide_fields.rdl",

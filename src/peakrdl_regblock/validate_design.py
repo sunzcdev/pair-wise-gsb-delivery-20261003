@@ -129,16 +129,13 @@ class DesignValidator(RDLListener):
         ):
             # field spans multiple sub-words
 
-            if node.is_sw_writable and not node.parent.get_property('buffer_writes'):
-                # ... and is writable without the protection of double-buffering
-                # Enforce 10.6.1-f
-                self.msg.error(
-                    f"Software-writable field '{node.inst_name}' shall not span"
-                    " multiple software-accessible subwords. Consider enabling"
-                    " write double-buffering.\n"
-                    "For more details, see: https://peakrdl-regblock.readthedocs.io/en/latest/udps/write_buffering.html",
-                    node.inst_src_ref
-                )
+            # Note: A software-writable field is permitted to span multiple
+            # software-accessible sub-words even without write double-buffering.
+            # Each sub-word write is applied independently to the field's
+            # storage using the write byte-enables (see field_logic/sw_onwrite),
+            # so a partial, single-sub-word write leaves the other sub-words
+            # untouched. Write double-buffering remains available for cases
+            # where the entire wide field must update atomically.
 
             if node.get_property('onread') is not None and not node.parent.get_property('buffer_reads'):
                 # ... is modified by an onread action without the atomicity of read buffering

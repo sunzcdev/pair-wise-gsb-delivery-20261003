@@ -46,9 +46,11 @@ class AddressDecode:
             accesswidth = node.parent.get_property('accesswidth')
             if regwidth > accesswidth:
                 # Is wide register.
-                # Determine the substrobe(s) relevant to this field
-                sidx_hi = field.msb // accesswidth
-                sidx_lo = field.lsb // accesswidth
+                # Determine the substrobe(s) relevant to this field.
+                # Use the sorted low/high bit positions so that msb0-declared
+                # fields produce an ascending slice range.
+                sidx_hi = field.high // accesswidth
+                sidx_lo = field.low // accesswidth
                 if sidx_hi == sidx_lo:
                     suffix = f"[{sidx_lo}]"
                 else:
@@ -62,6 +64,16 @@ class AddressDecode:
             path = get_indexed_path(self.top_node, node)
 
         return "decoded_reg_strb." + path
+
+    def get_subword_strobe(self, node: Union[RegNode, FieldNode], subword_idx: int) -> str:
+        """
+        Returns the Verilog string that represents the decode strobe for a
+        single sub-word of a wide register.
+        """
+        if isinstance(node, FieldNode):
+            node = node.parent
+        path = get_indexed_path(self.top_node, node)
+        return "decoded_reg_strb." + path + f"[{subword_idx}]"
 
     def get_external_block_access_strobe(self, node: 'AddressableNode') -> str:
         assert node.external

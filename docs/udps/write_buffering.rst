@@ -90,8 +90,17 @@ write-buffered.
 
 Wide Atomic Register
 ^^^^^^^^^^^^^^^^^^^^
-Without write-buffering, it is impossible to update the state of a 64-bit
-register using a 32-bit CPU interface in a single clock-cycle.
+A software-writable field is allowed to span multiple sub-words of a wide
+register even without write double-buffering. In that case each sub-word write
+is applied independently to the matching slice of the field's storage using the
+write byte-enables: a write to one sub-word updates only that slice while all
+other sub-words (and any adjacent register) keep their current value. This
+makes ordinary, non-buffered wide registers convenient for partial,
+sub-word-at-a-time updates.
+
+Write double-buffering is only required when the entire wide field must be
+updated *atomically*. Without write-buffering, it is impossible to update the
+state of a 64-bit register using a 32-bit CPU interface in a single clock-cycle.
 In this example, it still requires two write-cycles to update the register, but
 the register's storage element is not updated until both sub-words are written.
 Upon writing the 2nd sub-word (the higher byte address), the write data for both

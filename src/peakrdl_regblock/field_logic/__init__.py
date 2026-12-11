@@ -223,6 +223,35 @@ class FieldLogic:
             strb = self.exp.dereferencer.get_access_strobe(field)
             return f"{strb} && decoded_req_is_wr"
 
+    def get_sw_write_strobe(self, field: 'FieldNode') -> str:
+        """
+        Returns the Verilog expression that is asserted when a software write
+        operation actually updates this field.
+
+        For a field that spans multiple sub-words of a wide, non-buffered
+        register, this requires that the sub-word being written intersects the
+        field and enables at least one of its bits. This keeps accesses to
+        other sub-words of the same register from being mistaken for a write of
+        this field.
+        """
+        if field.parent.get_property('buffer_writes'):
+            return self.exp.write_buffering.get_write_strobe(field)
+
+        astrb = self.exp.dereferencer.get_access_strobe(field)
+
+        if self.is_field_split_by_subwords(field):
+            terms = []
+            for sidx in self.get_field_subword_idxs(field):
+                sub_strb = self.exp.dereferencer.get_subword_strobe(field, sidx)
+                biten = self.get_wr_biten(field, sidx)
+                terms.append(f"({sub_strb} && |({biten}))")
+            return f"{astrb} && decoded_req_is_wr && (" + " || ".join(terms) + ")"
+
+        accesswidth = field.parent.get_property("accesswidth")
+        sidx = field.low // accesswidth
+        biten = self.get_wr_biten(field, sidx)
+        return f"{astrb} && decoded_req_is_wr && |({biten})"
+
     def get_swmod_identifier(self, field: 'FieldNode') -> str:
         """
         Asserted when field is modified by software (written or read with a
@@ -230,10 +259,7 @@ class FieldLogic:
         """
         w_modifiable = field.is_sw_writable
         r_modifiable = field.get_property('onread') is not None
-        buffer_writes = field.parent.get_property('buffer_writes')
         buffer_reads = field.parent.get_property('buffer_reads')
-        accesswidth = field.parent.get_property("accesswidth")
-
 
         astrb = self.exp.dereferencer.get_access_strobe(field)
 
@@ -246,20 +272,7 @@ class FieldLogic:
             conditions.append(rstrb)
 
         if w_modifiable:
-            if buffer_writes:
-                wstrb = self.exp.write_buffering.get_write_strobe(field)
-            else:
-                wstrb = f"{astrb} && decoded_req_is_wr"
-
-            # Due to 10.6.1-f, it is impossible for a field that is sw-writable to
-            # be split across subwords.
-            # Therefore it is ok to get the subword idx from only one of the bit offsets
-            # in order to compute the biten range
-            sidx = field.low // accesswidth
-            biten = self.get_wr_biten(field, sidx)
-            wstrb += f" && |({biten})"
-
-            conditions.append(wstrb)
+            conditions.append(self.get_sw_write_strobe(field))
 
         if not conditions:
             # Not sw modifiable
@@ -319,27 +332,73 @@ class FieldLogic:
             # Regular non-buffered register
             # For normal fields this ends up passing-through the field's low/high
             # values unchanged.
-            # For fields within a wide register (accesswidth < regwidth), low/high
-            # may be shifted down and clamped depending on which sub-word is being accessed
+            # For fields within a wide register (accesswidth < regwidth), the
+            # slice is the intersection of the field and the selected sub-word
+            # window, expressed relative to the cpuif data bus.
             accesswidth = field.parent.get_property('accesswidth')
 
-            # Shift based on subword
-            high = field.high - (subword_idx * accesswidth)
-            low = field.low - (subword_idx * accesswidth)
-
-            # clamp to accesswidth
-            high = max(min(high, accesswidth), 0)
-            low = max(min(low, accesswidth), 0)
+            # Intersect the field's bit range with the sub-word's window
+            subword_low = subword_idx * accesswidth
+            subword_high = subword_low + accesswidth - 1
+            high = min(field.high, subword_high) - subword_low
+            low = max(field.low, subword_low) - subword_low
 
             if field.msb < field.lsb:
                 # slice is for an msb0 field.
-                # mirror it
+                # mirror it within the sub-word
                 bus_width = self.exp.cpuif.data_width
                 low = bus_width - 1 - low
                 high = bus_width - 1 - high
                 low, high = high, low
 
         return f"[{high}:{low}]"
+
+    def is_field_split_by_subwords(self, field: 'FieldNode') -> bool:
+        """
+        Returns True if the field is contained in a non-buffered wide register
+        and its bit range spans more than one software-accessible sub-word.
+        """
+        if field.parent.get_property('buffer_writes'):
+            # Write buffer holds the entire register. No sub-word splitting.
+            return False
+        accesswidth = field.parent.get_property('accesswidth')
+        regwidth = field.parent.get_property('regwidth')
+        if regwidth <= accesswidth:
+            return False
+        return (field.low // accesswidth) != (field.high // accesswidth)
+
+    def get_field_subword_idxs(self, field: 'FieldNode') -> 'List[int]':
+        """
+        Return the indexes of every sub-word that the field intersects, in
+        ascending order.
+
+        Bit positions (field.low / field.high) always use the normal numeric
+        ordering regardless of whether the field is declared msb0.
+        """
+        accesswidth = field.parent.get_property('accesswidth')
+        first = field.low // accesswidth
+        last = field.high // accesswidth
+        return list(range(first, last + 1))
+
+    def get_field_subword_storage_bitslice(self, field: 'FieldNode', subword_idx: int) -> str:
+        """
+        Return the bit-slice of the field's own storage element that is carried
+        by the given sub-word.
+        """
+        accesswidth = field.parent.get_property('accesswidth')
+        subword_low = subword_idx * accesswidth
+        subword_high = subword_low + accesswidth - 1
+
+        f_low = max(field.low, subword_low) - field.low
+        f_high = min(field.high, subword_high) - field.low
+
+        if field.msb < field.lsb:
+            # Mirror so the slice indexes the field's declared (msb0) ordering
+            f_low = field.width - 1 - f_low
+            f_high = field.width - 1 - f_high
+            f_low, f_high = f_high, f_low
+
+        return f"[{f_high}:{f_low}]"
 
     def get_wr_biten(self, field: 'FieldNode', subword_idx: int=0) -> str:
         """
