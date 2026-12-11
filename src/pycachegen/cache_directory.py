@@ -1,15 +1,20 @@
-from amaranth import Array, Module, Signal, unsigned
+from amaranth import Array, Module, Mux, Signal, unsigned
 from amaranth.lib import wiring
 from amaranth.lib.memory import Memory
 from amaranth.lib.wiring import In
 
 from .cache_config import InternalCacheConfig
-from .interfaces import DirectorySignature
+from .interfaces import BlockStatus, DirectorySignature
 
 
 class CacheDirectory(wiring.Component):
     def __init__(self, config: InternalCacheConfig):
         """Module for storing the tags, valid and dirty bits of the cache.
+
+        Besides the valid bit, every block has an occupancy status that also
+        distinguishes an empty block from a block that is reserved for an
+        in-flight fill. The status array is bounded by the cache's set/way
+        configuration.
 
         Args:
             config (InternalCacheConfig): Config of the cache.
@@ -48,15 +53,38 @@ class CacheDirectory(wiring.Component):
         dirty_bits = Array(
             [Signal(shape=unsigned(self.num_ways), name=f"dirty_bits{set_idx}") for set_idx in range(self.num_sets)]
         )
+        # Per-way occupancy: EMPTY, RESERVED (in-flight fill) or OCCUPIED.
+        status_bits = Array(
+            [
+                Signal(
+                    shape=unsigned(2 * self.num_ways),
+                    init=0,
+                    name=f"status_bits_{set_idx}",
+                )
+                for set_idx in range(self.num_sets)
+            ]
+        )
 
         # Output selected valid and dirty bits
         m.d.comb += self.port.valid_bits.eq(valid_bits[index])
         m.d.comb += self.port.dirty_bits.eq(dirty_bits[index])
+        for way in range(self.num_ways):
+            m.d.comb += self.port.status(way).eq(status_bits[index].word_select(way, 2))
 
         # Update valid and dirty bits
         with m.If(self.port.update_valid):
             m.d.sync += valid_bits[index].bit_select(write_way, 1).eq(self.port.data_valid)
         with m.If(self.port.update_dirty):
             m.d.sync += dirty_bits[index].bit_select(write_way, 1).eq(self.port.data_dirty)
+
+        # Update the occupancy status. An explicit status write wins; a valid bit
+        # update is mapped onto OCCUPIED/EMPTY for compatibility with callers that
+        # only know the valid bit.
+        with m.If(self.port.update_status):
+            m.d.sync += status_bits[index].word_select(write_way, 2).eq(self.port.data_status)
+        with m.Elif(self.port.update_valid):
+            m.d.sync += status_bits[index].word_select(write_way, 2).eq(
+                Mux(self.port.data_valid, BlockStatus.OCCUPIED, BlockStatus.EMPTY)
+            )
 
         return m

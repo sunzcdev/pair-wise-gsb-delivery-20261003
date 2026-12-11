@@ -6,6 +6,7 @@ from pycachegen.cache_config import (
     WritePolicies,
 )
 from pycachegen.cache_wrapper import CacheWrapper
+from pycachegen.interfaces import BlockStatus
 from pycachegen.pulpissimo.cache_subsystem import (
     CacheSubsystem as PulpissimoCacheSubsystem,
 )
@@ -13,6 +14,7 @@ from pycachegen.pulpissimo.cache_subsystem import (
 __version__ = "0.1.0"
 __all__ = [
     "ArbitrationScheme",
+    "BlockStatus",
     "CacheConfig",
     "ReplacementPolicies",
     "WritePolicies",

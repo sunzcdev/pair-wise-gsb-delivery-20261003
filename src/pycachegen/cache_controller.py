@@ -7,6 +7,7 @@ from amaranth.lib.wiring import In, Out
 from .cache_address import get_blockwise_incremented_address
 from .cache_config import InternalCacheConfig
 from .interfaces import (
+    BlockStatus,
     CacheStoreSignature,
     DirectorySignature,
     ReplacementPolicySignature,
@@ -50,8 +51,11 @@ class CacheController(wiring.Component):
         config = self.config
 
         # replacement policy things
-        # block to be replaced next for the set of the current fe_buffer_address
-        next_block_replacement = Signal(range(config.num_ways))
+        # Set and way that the current miss allocated. These are stable across the
+        # refill so that a reservation can be committed, and so that a later
+        # replacement policy update cannot move the in-flight fill.
+        allocation_index = Signal(config.index_width)
+        allocation_way = Signal(range(config.num_ways))
 
         # frontend input buffers
         fe_buffer_address = Signal(config.address_layout)
@@ -93,7 +97,6 @@ class CacheController(wiring.Component):
         fe_read_data_buffer = Signal(unsigned(config.data_width))
         # Use that index to assign the correct read data to the FE port
         m.d.comb += self.fe.read_data.eq(Mux(fe_read_data_select_buffer, fe_read_data_buffer, self.store.read_data))
-
         # States.READ_BLOCK
         # counter for how many read operations have been done so far
         read_block_read_counter = Signal(range(config.read_block_requests_needed + 1))
@@ -167,13 +170,13 @@ class CacheController(wiring.Component):
         # the actual logic of the evict block operation
         with m.If(evict_block_enable):
             with m.If(evict_block_counter < config.block_size):
-                # Send read request to cache store
+                # Send read request to cache store. Use the captured set so that a
+                # request for another set cannot redirect the eviction.
                 m.d.comb += [
                     self.store.read_request_valid.eq(1),
                     self.store.read_address.eq(evict_block_incremented_address),
                     self.store.read_way.eq(evict_block_way),
                 ]
-                # Store the address we just sent a request to
                 m.d.sync += evict_block_previous_word_offset.eq(evict_block_incremented_address.word_offset)
                 # Increment the total counter
                 m.d.sync += evict_block_counter.eq(evict_block_counter + 1)
@@ -215,22 +218,24 @@ class CacheController(wiring.Component):
                 m.d.sync += state.eq(States.SEND_MEM_REQUEST)
                 m.d.sync += send_mem_request_next_state.eq(next_state)
 
-        def prepare_block_write_back(next_state: States):
-            """Prepare everything for writing back the block to be replaced by the frontend request.
+        def prepare_block_write_back(next_state: States, index, way):
+            """Prepare everything for writing back the allocated block.
 
             This includes starting the evict operation and configuring the registers for the write back operation. The
             transition to the write back block state has to be performed manually. The directory read also has to be
-            performed manually. This function uses the repl_pol's current next_replacement_o, so the index for the
-            repl_pol must be set manually.
+            performed manually. The set/way to write back are passed in explicitly because the allocation registers are
+            only updated at the end of the cycle in which the miss was accepted.
 
             Args:
                 next_state (States): State to transition to after write back.
+                index: Set of the block to write back.
+                way: Way of the block to write back.
             """
             m.d.sync += [
                 # Write block from store to be replaced into a buffer should we need a write back
                 evict_block_enable.eq(1),
                 evict_block_address.as_value().eq(self.fe.address),
-                evict_block_way.eq(self.repl_pol.next_replacement),
+                evict_block_way.eq(way),
                 # Prepare things for the Write Back State should we transition to it
                 write_back_data_from_buffer.eq(1),
                 write_back_next_state.eq(next_state),
@@ -238,8 +243,8 @@ class CacheController(wiring.Component):
                 write_back_address.as_value().eq(
                     Cat(
                         C(0, unsigned(config.word_offset_width)),
-                        fe_address_view.index,
-                        self.directory.tag(self.repl_pol.next_replacement),
+                        index,
+                        self.directory.tag(way),
                     )
                 ),
             ]
@@ -273,9 +278,7 @@ class CacheController(wiring.Component):
                     ]
                     # purely for statistics: let the outside know if we had a hit
                     m.d.sync += self.hit_o.eq(hit_vector.any())
-                    # query replacement policy and buffer the next way to be replaced for this set
                     m.d.comb += self.repl_pol.set.eq(fe_address_view.index)
-                    m.d.sync += next_block_replacement.eq(self.repl_pol.next_replacement)
                     with m.If(hit_vector.any()):
                         # We have a hit
                         # update the replacement policy state
@@ -322,37 +325,73 @@ class CacheController(wiring.Component):
                             # write miss and write no-allocate -> only write to lower memory
                             send_fe_request_to_lower_mem(States.READY)
                         with m.Else():
-                            # In all other cases, we have to replace a block
-                            # Update valid bit and tag
-                            m.d.comb += [
-                                # read index is already set correctly
-                                # select way to be written to
-                                self.directory.write_way.eq(self.repl_pol.next_replacement),
-                                # update tag
-                                self.directory.data_tag.eq(fe_address_view.tag),
-                                self.directory.update_tag.eq(1),
-                                # update valid bit
-                                self.directory.data_valid.eq(1),
-                                self.directory.update_valid.eq(1),
+                            # In all other cases, we allocate a block. When the set
+                            # still has free blocks they are used first (the policy
+                            # candidate if it is itself free, otherwise the lowest free
+                            # block), so an occupied dirty block only has to be written
+                            # back when the set is really full. The configured
+                            # replacement policy still decides among occupied blocks.
+                            selected_way = self.repl_pol.next_replacement
+                            block_was_empty = self.repl_pol.selected_status == BlockStatus.EMPTY
+                            write_back_needed = (
+                                config.write_back
+                                & ~block_was_empty
+                                & self.directory.dirty_bits.bit_select(selected_way, 1)
+                            )
+                            # Remember the allocation so that the running refill, a
+                            # possible write back and the final commit all use the same
+                            # set/way, even if the replacement policy advances.
+                            m.d.sync += [
+                                allocation_index.eq(fe_address_view.index),
+                                allocation_way.eq(selected_way),
                             ]
-                            # Also update dirty bit if write back
+                            # This is a real access into the data path for this set/way:
+                            # it updates the following candidates. The configured
+                            # replacement policy keeps deciding among occupied blocks.
+                            m.d.comb += [
+                                self.directory.write_way.eq(selected_way),
+                                self.repl_pol.set.eq(fe_address_view.index),
+                                self.repl_pol.way.eq(selected_way),
+                                self.repl_pol.access.eq(1),
+                                self.repl_pol.replace.eq(1),
+                            ]
+                            # Set/clear the dirty bit of the allocated block. Write-through
+                            # caches do not maintain dirty state in the directory.
                             if config.write_back:
-                                # Set dirty bit if write, else clear it
                                 m.d.comb += [
                                     self.directory.data_dirty.eq(self.fe.write_strobe.any()),
                                     self.directory.update_dirty.eq(1),
                                 ]
-                            # find out whether we need a write back operation
-                            write_back_needed = config.write_back & self.directory.dirty_bits.bit_select(
-                                self.repl_pol.next_replacement, 1
+                            # A full write of a single word block is completed by the data
+                            # path in this cycle. Every other case still needs a refill
+                            # (or at least the write back), so the block is only reserved.
+                            direct_completion = Signal()
+                            m.d.comb += direct_completion.eq(
+                                self.fe.write_strobe.all()
+                                & (config.block_size == 1)
+                                & ~write_back_needed
                             )
-                            # update the replacement policy
-                            m.d.comb += [
-                                self.repl_pol.access.eq(1),
-                                self.repl_pol.replace.eq(1),
-                                self.repl_pol.set.eq(fe_address_view.index),
-                                self.repl_pol.way.eq(self.repl_pol.next_replacement),
-                            ]
+                            with m.If(direct_completion):
+                                m.d.comb += [
+                                    self.repl_pol.fill.eq(1),
+                                    self.directory.data_tag.eq(fe_address_view.tag),
+                                    self.directory.update_tag.eq(1),
+                                    self.directory.data_valid.eq(1),
+                                    self.directory.update_valid.eq(1),
+                                    self.directory.data_status.eq(BlockStatus.OCCUPIED),
+                                    self.directory.update_status.eq(1),
+                                ]
+                            with m.Elif(block_was_empty):
+                                # Reserve the free block while its data is in flight. It
+                                # counts as occupied for the replacement policy but is not
+                                # valid, so a partially filled block never answers a hit.
+                                m.d.comb += [
+                                    self.repl_pol.reserve.eq(1),
+                                    self.directory.data_valid.eq(0),
+                                    self.directory.update_valid.eq(1),
+                                    self.directory.data_status.eq(BlockStatus.RESERVED),
+                                    self.directory.update_status.eq(1),
+                                ]
                             with m.If(self.fe.write_strobe.any()):
                                 # Handle write
                                 with m.If((~self.fe.write_strobe.all()) | (config.block_size > 1)):
@@ -361,25 +400,23 @@ class CacheController(wiring.Component):
                                     m.d.sync += state.eq(States.READ_BLOCK)
                                     with m.If(write_back_needed):
                                         m.d.sync += read_block_next_state.eq(States.WRITE_BACK_BLOCK)
-                                        prepare_block_write_back(States.EXECUTE_FE_WRITE_REQUEST)
+                                        prepare_block_write_back(
+                                            States.EXECUTE_FE_WRITE_REQUEST, fe_address_view.index, selected_way
+                                        )
                                     with m.Else():
                                         m.d.sync += read_block_next_state.eq(States.EXECUTE_FE_WRITE_REQUEST)
                                 with m.Else():
                                     # full write -> no read block operation needed
                                     if config.write_back:
-                                        with m.If(
-                                            self.directory.dirty_bits.bit_select(self.repl_pol.next_replacement, 1)
-                                        ):
+                                        with m.If(write_back_needed):
                                             m.d.sync += [
                                                 # write back if dirty
                                                 state.eq(States.WRITE_BACK_BLOCK),
                                                 # Construct the correct address
                                                 write_back_address.index.eq(fe_address_view.index),
-                                                write_back_address.tag.eq(
-                                                    self.directory.tag(self.repl_pol.next_replacement)
-                                                ),
+                                                write_back_address.tag.eq(self.directory.tag(selected_way)),
                                                 write_back_address.word_offset.eq(0),
-                                                write_back_way.eq(self.repl_pol.next_replacement),
+                                                write_back_way.eq(selected_way),
                                                 # Select data source and next state after write back
                                                 write_back_data_from_buffer.eq(0),
                                                 # the EXECUTE_FE_WRITE_REQUEST State will write the data to the cache
@@ -395,7 +432,7 @@ class CacheController(wiring.Component):
                                                         fe_address_view.index,
                                                     )
                                                 ),
-                                                self.store.read_way.eq(self.repl_pol.next_replacement),
+                                                self.store.read_way.eq(selected_way),
                                             ]
                                         with m.Else():
                                             # Write the data to the cache and we're done if the block is not dirty
@@ -403,7 +440,7 @@ class CacheController(wiring.Component):
                                             m.d.comb += [
                                                 self.store.write_request_valid.eq(1),
                                                 self.store.write_address.eq(self.fe.address),
-                                                self.store.write_way.eq(self.repl_pol.next_replacement),
+                                                self.store.write_way.eq(selected_way),
                                                 self.store.write_data.eq(self.fe.write_data),
                                                 self.store.byte_strobe.eq(self.fe.write_strobe),
                                             ]
@@ -414,7 +451,7 @@ class CacheController(wiring.Component):
                                         m.d.comb += [
                                             self.store.write_request_valid.eq(1),
                                             self.store.write_address.eq(self.fe.address),
-                                            self.store.write_way.eq(self.repl_pol.next_replacement),
+                                            self.store.write_way.eq(selected_way),
                                             self.store.write_data.eq(self.fe.write_data),
                                             self.store.byte_strobe.eq(self.fe.write_strobe),
                                         ]
@@ -423,7 +460,7 @@ class CacheController(wiring.Component):
                                 m.d.sync += state.eq(States.READ_BLOCK)
                                 with m.If(write_back_needed):
                                     m.d.sync += read_block_next_state.eq(States.WRITE_BACK_BLOCK)
-                                    prepare_block_write_back(States.READY)
+                                    prepare_block_write_back(States.READY, fe_address_view.index, selected_way)
                                 with m.Else():
                                     m.d.sync += read_block_next_state.eq(States.READY)
             with m.Case(States.WRITE_BACK_BLOCK):
@@ -541,10 +578,37 @@ class CacheController(wiring.Component):
                     m.d.comb += [
                         self.store.write_request_valid.eq(1),
                         self.store.write_address.eq(read_block_write_address),
-                        self.store.write_way.eq(next_block_replacement),
+                        self.store.write_way.eq(allocation_way),
                         self.store.write_data.eq(read_block_write_data),
                         self.store.byte_strobe.eq(-1),
                     ]
+                    # The block is now really present in its allocation. Announce the
+                    # new tag/valid/status together with the last word so that the
+                    # block becomes a hit for a following request only after it is
+                    # fully filled.
+                    with m.If(
+                        (read_block_write_counter == (config.be_word_multiplier - 1))
+                        & (read_block_read_counter == config.read_block_requests_needed)
+                    ):
+                        m.d.comb += [
+                            # Commit into the set/way that was allocated for this fill,
+                            # not into whatever set the last frontend address pointed to.
+                            self.directory.index.eq(allocation_index),
+                            self.directory.write_way.eq(allocation_way),
+                            self.directory.data_tag.eq(fe_buffer_address.tag),
+                            self.directory.update_tag.eq(1),
+                            self.directory.data_valid.eq(1),
+                            self.directory.update_valid.eq(1),
+                            self.directory.data_status.eq(BlockStatus.OCCUPIED),
+                            self.directory.update_status.eq(1),
+                            # Commit the matching policy occupancy entry as well. The
+                            # policy's set/way inputs are state-dependent, so drive the
+                            # captured allocation explicitly rather than relying on the
+                            # last READY-cycle query values.
+                            self.repl_pol.set.eq(allocation_index),
+                            self.repl_pol.way.eq(allocation_way),
+                            self.repl_pol.fill.eq(1),
+                        ]
                     # increment write counter
                     m.d.sync += read_block_write_counter.eq(read_block_write_counter + 1)
 
@@ -575,10 +639,30 @@ class CacheController(wiring.Component):
                 m.d.comb += [
                     self.store.write_request_valid.eq(1),
                     self.store.write_address.eq(fe_buffer_address),
-                    self.store.write_way.eq(next_block_replacement),
+                    self.store.write_way.eq(allocation_way),
                     self.store.write_data.eq(fe_buffer_write_data),
                     self.store.byte_strobe.eq(fe_buffer_write_strobe),
+                    # The block is now present in its allocation. A read block
+                    # operation already committed the same tag, so this is a no-op
+                    # there; for a full write that skipped the read block it is the
+                    # commit of the replacement.
+                    self.directory.index.eq(allocation_index),
+                    self.directory.write_way.eq(allocation_way),
+                    self.directory.data_tag.eq(fe_buffer_address.tag),
+                    self.directory.update_tag.eq(1),
+                    self.directory.data_valid.eq(1),
+                    self.directory.update_valid.eq(1),
+                    self.directory.data_status.eq(BlockStatus.OCCUPIED),
+                    self.directory.update_status.eq(1),
+                    self.repl_pol.set.eq(allocation_index),
+                    self.repl_pol.way.eq(allocation_way),
+                    self.repl_pol.fill.eq(1),
                 ]
+                if config.write_back:
+                    m.d.comb += [
+                        self.directory.data_dirty.eq(1),
+                        self.directory.update_dirty.eq(1),
+                    ]
                 with m.If(config.write_back):
                     # We're done if using write back
                     m.d.sync += state.eq(States.READY)

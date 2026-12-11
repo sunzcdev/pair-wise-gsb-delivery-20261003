@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from amaranth import unsigned
@@ -9,6 +10,19 @@ from amaranth.utils import exact_log2
 
 if TYPE_CHECKING:
     from .cache_config import InternalCacheConfig
+
+
+class BlockStatus(Enum):
+    """Occupancy of one block inside a cache set.
+
+    The three states are distinct for the replacement policy: a reserved block
+    already belongs to an in-flight fill, so it must be treated like an
+    occupied block, but it is not allowed to answer hits yet.
+    """
+
+    EMPTY = 0
+    RESERVED = 1
+    OCCUPIED = 2
 
 
 class CacheStoreSignature(wiring.Signature):
@@ -62,10 +76,12 @@ class DirectorySignature(wiring.Signature):
                 # index is used for all reads and writes
                 ("index", Out(self.index_width)),
                 # read operation: The tags, valid and dirty bits of all blocks in the
-                # selected set
+                # selected set. valid_bits only covers blocks that are fully present,
+                # block_status additionally distinguishes empty and reserved blocks.
                 ("tags", In(self.num_ways * self.tag_width)),
                 ("valid_bits", In(self.num_ways)),
                 ("dirty_bits", In(self.num_ways)),
+                ("block_status", In(self.num_ways * 2)),
                 # write_way selects the way for all write operations
                 ("write_way", Out(exact_log2(self.num_ways))),
                 # All write operations have a data_ signal that carries the write data
@@ -79,6 +95,12 @@ class DirectorySignature(wiring.Signature):
                 # dirty
                 ("data_dirty", Out(1)),
                 ("update_dirty", Out(1)),
+                # occupancy: A reserved block already belongs to an in-flight fill,
+                # so it is neither free nor allowed to answer hits. Writing the status
+                # takes precedence over update_valid, which only maps to
+                # OCCUPIED/EMPTY and is kept for compatibility.
+                ("data_status", Out(BlockStatus)),
+                ("update_status", Out(1)),
             ]
         )
 
@@ -99,10 +121,18 @@ class DirectoryInterface(wiring.PureInterface):
     def tag(self, way):
         return self.tags.word_select(way, self.signature.tag_width)
 
+    def status(self, way):
+        return self.block_status.word_select(way, 2)
+
 
 class ReplacementPolicySignature(wiring.Signature):
     def __init__(self, config: InternalCacheConfig):
         """Signature of the replacement policy.
+
+        The policy owns one occupancy state per (set, way) that is bounded by the
+        cache configuration, mirroring the directory. It reports both the raw
+        candidate of the configured replacement policy and the actually usable
+        selection, together with the status of both.
 
         Args:
             config (InternalCacheConfig): _description_
@@ -111,11 +141,37 @@ class ReplacementPolicySignature(wiring.Signature):
         self.num_ways = config.num_ways
         super().__init__(
             [
+                # Real accesses (hits or genuine replacements) and the current set/way.
                 ("access", Out(1)),
                 ("replace", Out(1)),
                 ("set", Out(range(self.num_sets))),
                 ("way", Out(range(self.num_ways))),
+                # Occupancy commands: A reservation already belongs to an in-flight
+                # fill, so it must be treated as occupied. A cancel turns a
+                # reservation back into an empty block, an invalidate frees a
+                # committed block.
+                ("reserve", Out(1)),
+                ("fill", Out(1)),
+                ("cancel", Out(1)),
+                ("invalidate", Out(1)),
+                # Raw candidate of the configured replacement policy.
+                ("policy_candidate", In(range(self.num_ways))),
+                ("policy_candidate_status", In(BlockStatus)),
+                # Effective selection for a miss and the status of its way, so the
+                # selection interface can tell occupied, empty and reserved apart.
                 ("next_replacement", In(range(self.num_ways))),
+                ("next_replacement_status", In(BlockStatus)),
+                # Whether the selected set still has at least one free block.
+                ("empty_available", In(1)),
+                # Lowest empty way of the selected set. This is stable regardless of
+                # the access history, unlike the policy candidate.
+                ("empty_way", In(range(self.num_ways))),
+                # Way that should actually be used for a miss: an empty way whenever
+                # one is available, the policy candidate otherwise.
+                ("selected_way", In(range(self.num_ways))),
+                ("selected_status", In(BlockStatus)),
+                # One bit per way that is currently committed (occupied) in the set.
+                ("occupied_bits", In(self.num_ways)),
             ]
         )
 
