@@ -127,6 +127,17 @@ class Exporter(ExporterSubcommandPlugin):
             blocks with large readback fan-in"""
         )
         arg_group.add_argument(
+            "--rt-read-slow-region",
+            metavar="LO:HI",
+            default=None,
+            help="""Designate an inclusive byte-address range (hex or decimal,
+            e.g. 0x100:0x17F) as the high-fan-in slow read region. Reads
+            inside the range get one retiming stage; all other reads keep the
+            original zero-latency direct response. An in-order response
+            tracker preserves data/error identity across mixed fast/slow
+            accesses."""
+        )
+        arg_group.add_argument(
             "--rt-read-response",
             action="store_true",
             default=False,
@@ -207,6 +218,20 @@ class Exporter(ExporterSubcommandPlugin):
             raise RuntimeError
 
 
+        read_slow_region = None
+        if options.rt_read_slow_region:
+            try:
+                lo_s, hi_s = options.rt_read_slow_region.split(":", 1)
+                read_slow_region = (int(lo_s, 0), int(hi_s, 0))
+            except (ValueError, AttributeError) as error:
+                print(
+                    f"error: invalid --rt-read-slow-region value "
+                    f"'{options.rt_read_slow_region}': expected LO:HI "
+                    f"(e.g. 0x100:0x17F)",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2) from error
+
         x = RegblockExporter()
         x.export(
             top_node,
@@ -216,6 +241,7 @@ class Exporter(ExporterSubcommandPlugin):
             package_name=options.package_name,
             reuse_hwif_typedefs=(options.type_style == "lexical"),
             retime_read_fanin=options.rt_read_fanin,
+            read_slow_region=read_slow_region,
             retime_read_response=options.rt_read_response,
             retime_external_reg=retime_external_reg,
             retime_external_regfile=retime_external_regfile,

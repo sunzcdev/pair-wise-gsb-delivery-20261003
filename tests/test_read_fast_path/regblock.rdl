@@ -1,0 +1,41 @@
+// Canonical "fast small group + large high-fan-in map" fixture for the
+// segmented read-path (rdl-read-fanin-fast-path, question 76860).
+//
+//  - fast_status0..3 : four small read-only registers at the low addresses
+//    with distinct reset constants. Their direct readback mux is tiny and
+//    must keep the original zero-extra-latency response.
+//  - slow_data[N]    : a large array of writable registers in a high address
+//    region separated from the fast group by an unused gap. Its readback
+//    fan-in is large and is the region that needs retiming.
+addrmap top #(
+    longint N_SLOW = 32,
+    longint SLOW_BASE = 256
+) {
+    reg fast_status_reg0_t {
+        regwidth = 32;
+        field { sw = r; hw = na; } value[31:0] = 0xF0000001;
+    };
+    reg fast_status_reg1_t {
+        regwidth = 32;
+        field { sw = r; hw = na; } value[31:0] = 0xF0000002;
+    };
+    reg fast_status_reg2_t {
+        regwidth = 32;
+        field { sw = r; hw = na; } value[31:0] = 0xF0000004;
+    };
+    reg fast_status_reg3_t {
+        regwidth = 32;
+        field { sw = r; hw = na; } value[31:0] = 0xF0000008;
+    };
+
+    fast_status_reg0_t fast_status0 @ 0x00;
+    fast_status_reg1_t fast_status1 @ 0x04;
+    fast_status_reg2_t fast_status2 @ 0x08;
+    fast_status_reg3_t fast_status3 @ 0x0C;
+
+    reg slow_data_reg_t {
+        regwidth = 32;
+        field { sw = rw; hw = na; } value[31:0] = 0;
+    };
+    slow_data_reg_t slow_data[N_SLOW] @ SLOW_BASE;
+};

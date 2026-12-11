@@ -54,3 +54,17 @@ A second optional read response retiming register can be enabled in-line with th
 path back to the CPU interface layer. This can be useful if the CPU interface protocol
 used has a fully combinational response path, and the design's complexity requires
 this path to be retimed further.
+
+If only one region of the address map suffers from a large readback fan-in, the
+uniform fanin retiming stage can be too blunt of an instrument: it adds a cycle
+of latency to *every* read, including small register groups whose read paths are
+already fast. For these designs, a segmented fast/slow read path can be enabled
+via the ``read_slow_region`` exporter option. Reads inside the designated
+byte-address range are served by a region-local partitioned readback mux with a
+retiming cut (one extra cycle), while all other reads keep the original
+zero-latency direct response. A small in-order response tracker merges the two
+latency classes so that data and error responses always stay bound to the
+request that produced them, even for adjacent fast/slow accesses and illegal
+addresses. The tracker's depth is a small constant derived from the pipeline
+window, and the slow partition geometry is derived from the region's own span,
+so neither scales with unused address space.

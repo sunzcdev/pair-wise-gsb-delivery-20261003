@@ -32,7 +32,7 @@ module {{ds.module_name}}
 {%- if ds.has_external_addressable %}
     logic external_pending;
 {%- endif %}
-{% if ds.min_read_latency == ds.min_write_latency %}
+{% if ds.read_response_latency == ds.min_write_latency %}
     // Read & write latencies are balanced. Stalls not required
     {%- if ds.has_external_addressable %}
     // except if external
@@ -42,9 +42,9 @@ module {{ds.module_name}}
     assign cpuif_req_stall_rd = '0;
     assign cpuif_req_stall_wr = '0;
     {%- endif %}
-{%- elif ds.min_read_latency > ds.min_write_latency %}
+{%- elif ds.read_response_latency > ds.min_write_latency %}
     // Read latency > write latency. May need to delay next write that follows a read
-    logic [{{ds.min_read_latency - ds.min_write_latency - 1}}:0] cpuif_req_stall_sr;
+    logic [{{ds.read_response_latency - ds.min_write_latency - 1}}:0] cpuif_req_stall_sr;
     always_ff {{get_always_ff_event(cpuif.reset)}} begin
         if({{get_resetsignal(cpuif.reset)}}) begin
             cpuif_req_stall_sr <= '0;
@@ -63,7 +63,7 @@ module {{ds.module_name}}
     {%- endif %}
 {%- else %}
     // Write latency > read latency. May need to delay next read that follows a write
-    logic [{{ds.min_write_latency - ds.min_read_latency - 1}}:0] cpuif_req_stall_sr;
+    logic [{{ds.min_write_latency - ds.read_response_latency - 1}}:0] cpuif_req_stall_sr;
     always_ff {{get_always_ff_event(cpuif.reset)}} begin
         if({{get_resetsignal(cpuif.reset)}}) begin
             cpuif_req_stall_sr <= '0;

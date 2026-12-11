@@ -1,7 +1,14 @@
 from typing import TYPE_CHECKING
 
 from .readback_mux_generator import ReadbackMuxGenerator, RetimedReadbackMuxGenerator, RetimedExtBlockReadbackMuxGenerator
+from .segmented import (
+    ReadPathPlan,
+    FastSegmentReadbackMuxGenerator,
+    SlowSegmentReadbackMuxGenerator,
+    SegmentedExtReadbackMuxGenerator,
+)
 from ..utils import clog2
+from ..sv_int import SVInt
 
 if TYPE_CHECKING:
     from ..exporter import RegblockExporter, DesignState
@@ -15,6 +22,8 @@ class Readback:
         return self.exp.ds
 
     def get_implementation(self) -> str:
+        if self.ds.read_path_active:
+            return self.get_segmented_implementation()
         if self.ds.retime_read_fanin:
             return self.get_2stage_implementation()
         else:
@@ -96,6 +105,54 @@ class Readback:
         }
         template = self.exp.jj_env.get_template(
             "readback/templates/readback_with_rt.sv"
+        )
+
+        return template.render(context)
+
+
+    def get_segmented_implementation(self) -> str:
+        """
+        Implements the segmented fast/slow readback path.
+
+        The slow region is retimed with a region-local partitioned mux and a
+        small in-order response tracker merges it with the zero-latency fast
+        mux.  See ``readback/segmented.py`` and
+        ``readback/templates/readback_segmented.sv``.
+        """
+        region = self.ds.read_slow_region
+        assert region is not None
+        plan = ReadPathPlan(self.ds, region)
+        self.ds.read_path_plan = plan  # type: ignore[attr-defined]
+
+        fast_gen = FastSegmentReadbackMuxGenerator(self.exp, plan)
+        fast_mux_impl = fast_gen.get_content(self.ds.top_node) or ""
+
+        slow_gen = SlowSegmentReadbackMuxGenerator(self.exp, plan)
+        slow_mux_impl = slow_gen.get_content(self.ds.top_node) or ""
+
+        if self.ds.has_external_addressable:
+            ext_gen = SegmentedExtReadbackMuxGenerator(self.exp)
+            ext_mux_impl = ext_gen.get_content(self.ds.top_node) or ""
+        else:
+            ext_mux_impl = ""
+
+        if not fast_mux_impl and not slow_mux_impl and not ext_mux_impl:
+            # Design has no readable addresses.
+            return self.get_empty_implementation()
+
+        context = {
+            "fast_mux": fast_mux_impl,
+            "slow_mux": slow_mux_impl,
+            "ext_mux": ext_mux_impl,
+            "plan": plan,
+            "cpuif": self.exp.cpuif,
+            "ds": self.ds,
+            "SVInt": SVInt,
+            'get_always_ff_event': self.exp.dereferencer.get_always_ff_event,
+            'get_resetsignal': self.exp.dereferencer.get_resetsignal,
+        }
+        template = self.exp.jj_env.get_template(
+            "readback/templates/readback_segmented.sv"
         )
 
         return template.render(context)

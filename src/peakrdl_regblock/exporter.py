@@ -9,6 +9,7 @@ from .addr_decode import AddressDecode
 from .field_logic import FieldLogic
 from .dereferencer import Dereferencer
 from .readback import Readback
+from .readback.segmented import ReadPathRegion, normalize_region
 from .identifier_filter import kw_filter as kwf
 from .utils import clog2
 from .scan_design import DesignScanner
@@ -91,6 +92,33 @@ class RegblockExporter:
             readback path so that logic-levels and fanin are minimized.
 
             Enabling this option will increase read transfer latency by 1 clock cycle.
+        read_slow_region:
+            Optional inclusive byte-address range ``(addr_lo, addr_hi)`` (or a
+            :class:`peakrdl_regblock.readback.segmented.ReadPathRegion`) that
+            selects the high-fan-in "slow" side of a segmented read path.
+
+            When provided, the exported block keeps the original zero-latency
+            direct read response for every address outside the range (the small
+            register group retains one result per accepted cycle), while reads
+            inside the range are decoded by a region-local partitioned readback
+            mux with a retiming cut that shortens the critical combinational
+            path.  The slow region adds one response cycle.
+
+            A small fixed-depth in-order response tracker merges the two
+            latency classes: responses are always delivered in request order,
+            and returned data/error are bound to the exact request that
+            produced them (including adjacent fast/slow accesses and illegal
+            addresses).  Tracker storage depth is derived from the pipeline
+            window, not from the address span, so enlarging unused address
+            space does not allocate address-sized staging.
+
+            This option is independent of ``retime_read_fanin``: the legacy
+            all-fast (``retime_read_fanin=False``) and uniform one-cycle wait
+            (``retime_read_fanin=True``) configurations keep their exact prior
+            behaviour.  When ``read_slow_region`` is set it takes precedence:
+            the uniform fanin retiming is disabled since the slow region
+            already provides its own retiming cut.  ``retime_read_response``
+            still adds its optional output stage.
         retime_read_response: bool
             Set this to ``True`` to enable an additional retiming flop stage between
             the readback mux and the CPU interface response logic.
@@ -271,6 +299,31 @@ class DesignState:
         self.retime_external_mem = kwargs.pop("retime_external_mem", False) # type: bool
         self.retime_external_addrmap = kwargs.pop("retime_external_addrmap", False) # type: bool
 
+        # Segmented fast/slow read path.  When set, addresses inside the given
+        # inclusive byte range use a retimed partitioned read mux (+1 cycle)
+        # while all other reads keep the original zero-latency direct path.
+        # The response tracker preserves request ordering and data/error
+        # identity across the two latency classes.
+        self.read_slow_region = normalize_region(
+            kwargs.pop("read_slow_region", None)
+        ) # type: Optional[ReadPathRegion]
+        # Populated by the Readback generator once the plan is built.
+        self.read_path_plan = None
+
+        if self.read_slow_region is not None and self.retime_read_fanin:
+            # The segmented fast/slow read path supersedes the uniform fanin
+            # retiming: the slow region already gets its own retiming cut, and
+            # the rest of the map keeps the zero-latency direct path.  Force
+            # the legacy uniform mode off so that all downstream conditionals
+            # (readback structure, external ack path, latency accounting) stay
+            # mutually consistent.
+            msg.warning(
+                "read_slow_region takes precedence over retime_read_fanin. "
+                "Disabling uniform read fan-in retiming.",
+                self.top_node.def_src_ref
+            )
+            self.retime_read_fanin = False
+
         # Default reset type
         self.default_reset_activelow = kwargs.pop("default_reset_activelow", False) # type: bool
         self.default_reset_async = kwargs.pop("default_reset_async", False) # type: bool
@@ -336,9 +389,33 @@ class DesignState:
                 self.retime_read_fanin = False
 
     @property
+    def read_path_active(self) -> bool:
+        """True when the segmented fast/slow read path is requested."""
+        return self.read_slow_region is not None
+
+    @property
     def min_read_latency(self) -> int:
         n = 0
         if self.retime_read_fanin:
+            n += 1
+        if self.retime_read_response:
+            n += 1
+        return n
+
+    @property
+    def read_response_latency(self) -> int:
+        """
+        Worst-case latency (in clock cycles) from an accepted read request to
+        the internal ``cpuif_rd_ack``/data/error response.
+
+        Used by the module-level read/write stall balancing and by CPUIFs that
+        size their outstanding transaction buffers.  For the segmented path
+        this is the slow region's latency (the fast region remains 0).
+        """
+        n = 0
+        if self.read_path_active and self.read_slow_region is not None:
+            n = max(n, self.read_slow_region.latency)
+        elif self.retime_read_fanin:
             n += 1
         if self.retime_read_response:
             n += 1
