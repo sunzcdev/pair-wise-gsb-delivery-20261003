@@ -6,7 +6,10 @@ from .decoder import InstructionDecoder
 from .alsru import ALSRU
 
 
-__all__ = ["ProgramCounter", "CondSelector", "ShiftSequencer", "BusArbiter", "CoreFSM"]
+__all__ = [
+    "ProgramCounter", "CondSelector", "ShiftSequencer",
+    "ReadReturnTracker", "BusArbiter", "CoreFSM",
+]
 
 
 class ProgramCounter(wiring.Component):
@@ -92,6 +95,288 @@ class ShiftSequencer(wiring.Component):
         return m
 
 
+class ReadReturnTracker(wiring.Component):
+    """Bounded identity tracker for two independent read-return sources.
+
+    The original :class:`BusArbiter` selected ``i_mem_data`` or
+    ``i_ext_data`` with a registered source bit and returned the selected
+    word combinationally.  Consequently a delayed external word, a later
+    change of the local memory input, or a second request returning the same
+    value could not be attributed to the request that was actually admitted.
+
+    This tracker records one immutable transaction per admitted read.  A
+    transaction keeps its source, address and unique identifier until its
+    response is received; completed records are placed in completion order in
+    a small ready queue and remain at ``o_data`` until the consumer asserts
+    ``i_take``.  The two sources may complete independently: a local response
+    can be published and consumed while an external transaction is still
+    pending.  The table and ready queue have fixed depth, so running for more
+    cycles only updates counters and event strobes.
+    """
+
+    MEM = 0
+    EXT = 1
+
+    def __init__(self, *, depth=4, id_bits=8, addr_bits=16,
+                 data_bits=16, count_bits=16):
+        if depth < 1:
+            raise ValueError("ReadReturnTracker depth must be at least 1")
+        if not 1 <= id_bits <= 16 or not 1 <= addr_bits <= 32 or not 1 <= data_bits <= 32:
+            raise ValueError("transaction field widths must be positive")
+        if count_bits < 1:
+            raise ValueError("count width must be positive")
+
+        self.depth = depth
+        self.id_bits = id_bits
+        self.addr_bits = addr_bits
+        self.data_bits = data_bits
+        self.count_bits = count_bits
+
+        super().__init__({
+            # Request ingress.  i_req_valid is the actual read grant cycle.
+            "i_req_valid":  In(1),
+            "o_req_ready":  Out(1),
+            "i_req_source": In(1),  # ReadReturnTracker.MEM / EXT
+            "i_req_addr":   In(addr_bits),
+            "i_cancel":     In(1),  # cancel this not-yet-admitted candidate
+
+            # Independent response strobes and data from the two read ports.
+            "i_mem_response": In(1),
+            "i_ext_response": In(1),
+            "i_mem_data":     In(data_bits),
+            "i_ext_data":     In(data_bits),
+
+            # Consumer handshake for the completed record at the head.
+            "i_take": In(1),
+
+            # Stable published result and its identity.
+            "o_valid":  Out(1),
+            "o_data":   Out(data_bits),
+            "o_source": Out(1),
+            "o_id":     Out(id_bits),
+            "o_addr":   Out(addr_bits),
+
+            # One-cycle event strobes, available after the qualifying edge.
+            "o_sent":          Out(1),
+            "o_mem_sent":      Out(1),
+            "o_ext_sent":      Out(1),
+            "o_response":      Out(1),
+            "o_mem_response":  Out(1),
+            "o_ext_response":  Out(1),
+            "o_taken":         Out(1),
+            "o_cancelled":     Out(1),
+            "o_stray":         Out(1),
+            "o_mem_stray":     Out(1),
+            "o_ext_stray":     Out(1),
+
+            # Finite occupancy and monotonic (small-test) observability.
+            "o_level":        Out(range(depth + 1)),
+            "o_inflight":     Out(range(depth + 1)),
+            "o_sent_count":  Out(count_bits),
+            "o_mem_sent_count": Out(count_bits),
+            "o_ext_sent_count": Out(count_bits),
+            "o_response_count": Out(count_bits),
+            "o_mem_response_count": Out(count_bits),
+            "o_ext_response_count": Out(count_bits),
+            "o_take_count":  Out(count_bits),
+            "o_mem_take_count": Out(count_bits),
+            "o_ext_take_count": Out(count_bits),
+            "o_cancel_count": Out(count_bits),
+            "o_stray_count":  Out(count_bits),
+            "o_mem_stray_count": Out(count_bits),
+            "o_ext_stray_count": Out(count_bits),
+        })
+
+    def elaborate(self, platform):
+        m = Module()
+
+        slot_valid  = Array(Signal(name=f"r_slot_valid_{i}") for i in range(self.depth))
+        slot_ready  = Array(Signal(name=f"r_slot_ready_{i}") for i in range(self.depth))
+        slot_source = Array(Signal(1, name=f"r_slot_source_{i}") for i in range(self.depth))
+        slot_id     = Array(Signal(self.id_bits, name=f"r_slot_id_{i}") for i in range(self.depth))
+        slot_addr   = Array(Signal(self.addr_bits, name=f"r_slot_addr_{i}") for i in range(self.depth))
+        slot_data   = Array(Signal(self.data_bits, name=f"r_slot_data_{i}") for i in range(self.depth))
+        slot_born   = Array(Signal(self.count_bits, name=f"r_slot_born_{i}")
+                            for i in range(self.depth))
+
+        # Completion-order queue containing slot indices.
+        ready_q     = Array(Signal(range(self.depth), name=f"r_ready_q_{i}")
+                            for i in range(self.depth))
+        q_head      = Signal(range(self.depth), init=0)
+        q_tail      = Signal(range(self.depth), init=0)
+        q_level     = Signal(range(self.depth + 1), init=0)
+
+        r_count        = Signal(range(self.depth + 1), init=0)
+        r_next_id      = Signal(self.id_bits, init=1)
+        r_born_next    = Signal(self.count_bits, init=0)
+
+        r_sent_count        = Signal(self.count_bits, init=0)
+        r_mem_sent_count    = Signal(self.count_bits, init=0)
+        r_ext_sent_count    = Signal(self.count_bits, init=0)
+        r_response_count    = Signal(self.count_bits, init=0)
+        r_mem_response_count = Signal(self.count_bits, init=0)
+        r_ext_response_count = Signal(self.count_bits, init=0)
+        r_take_count        = Signal(self.count_bits, init=0)
+        r_mem_take_count    = Signal(self.count_bits, init=0)
+        r_ext_take_count    = Signal(self.count_bits, init=0)
+        r_cancel_count      = Signal(self.count_bits, init=0)
+        r_stray_count       = Signal(self.count_bits, init=0)
+        r_mem_stray_count   = Signal(self.count_bits, init=0)
+        r_ext_stray_count   = Signal(self.count_bits, init=0)
+
+        m.d.comb += self.o_req_ready.eq(r_count < self.depth)
+
+        s_admit = self.i_req_valid & self.o_req_ready & ~self.i_cancel
+        s_cancel_request = self.i_req_valid & self.i_cancel
+        s_take = self.i_take & (q_level != 0)
+        head_slot = ready_q[q_head]
+
+        # Allocate the lowest-numbered empty slot.  The reversed Mux chain lets
+        # a lower slot override a higher candidate.
+        alloc_idx = Const(self.depth)
+        for i in reversed(range(self.depth)):
+            alloc_idx = Mux(~slot_valid[i], i, alloc_idx)
+
+        def oldest_pending(source):
+            match = Const(0)
+            oldest_born = Const(0)
+            found = Const(0)
+            for i in range(self.depth):
+                pending = (slot_valid[i] & ~slot_ready[i] &
+                           (slot_source[i] == source))
+                first = pending & ~found
+                older = pending & found & (slot_born[i] < oldest_born)
+                choose = first | older
+                match = Mux(choose, i, match)
+                oldest_born = Mux(choose, slot_born[i], oldest_born)
+                found = found | pending
+            return match, found
+
+        mem_match, mem_pending = oldest_pending(self.MEM)
+        ext_match, ext_pending = oldest_pending(self.EXT)
+        mem_hit = self.i_mem_response & mem_pending
+        ext_hit = self.i_ext_response & ext_pending
+
+        q_tail_after_one = Mux(q_tail == self.depth - 1, 0, q_tail + 1)
+        q_tail_after_two = Mux(q_tail_after_one == self.depth - 1,
+                               0, q_tail_after_one + 1)
+        ext_queue_index = Mux(mem_hit, q_tail_after_one, q_tail)
+        push_count = mem_hit + ext_hit
+        next_q_tail = Mux(
+            mem_hit & ext_hit, q_tail_after_two,
+            Mux(mem_hit | ext_hit, q_tail_after_one, q_tail))
+        next_q_head = Mux(
+            s_take, Mux(q_head == self.depth - 1, 0, q_head + 1), q_head)
+        next_q_level = q_level + push_count - s_take
+        next_count = r_count + s_admit - s_take
+
+        m.d.comb += [
+            self.o_valid.eq(q_level != 0),
+            self.o_data.eq(slot_data[head_slot]),
+            self.o_source.eq(slot_source[head_slot]),
+            self.o_id.eq(slot_id[head_slot]),
+            self.o_addr.eq(slot_addr[head_slot]),
+            self.o_level.eq(q_level),
+            self.o_inflight.eq(r_count),
+
+            self.o_sent_count.eq(r_sent_count),
+            self.o_mem_sent_count.eq(r_mem_sent_count),
+            self.o_ext_sent_count.eq(r_ext_sent_count),
+            self.o_response_count.eq(r_response_count),
+            self.o_mem_response_count.eq(r_mem_response_count),
+            self.o_ext_response_count.eq(r_ext_response_count),
+            self.o_take_count.eq(r_take_count),
+            self.o_mem_take_count.eq(r_mem_take_count),
+            self.o_ext_take_count.eq(r_ext_take_count),
+            self.o_cancel_count.eq(r_cancel_count),
+            self.o_stray_count.eq(r_stray_count),
+            self.o_mem_stray_count.eq(r_mem_stray_count),
+            self.o_ext_stray_count.eq(r_ext_stray_count),
+        ]
+
+        # Registered one-cycle event strobes.  The combinational event values
+        # are the conditions sampled at the active clock edge.
+        m.d.sync += [
+            self.o_sent.eq(s_admit),
+            self.o_mem_sent.eq(s_admit & (self.i_req_source == self.MEM)),
+            self.o_ext_sent.eq(s_admit & (self.i_req_source == self.EXT)),
+            self.o_response.eq(mem_hit | ext_hit),
+            self.o_mem_response.eq(mem_hit),
+            self.o_ext_response.eq(ext_hit),
+            self.o_taken.eq(s_take),
+            self.o_cancelled.eq(s_cancel_request),
+            self.o_stray.eq((self.i_mem_response & ~mem_pending) |
+                            (self.i_ext_response & ~ext_pending)),
+            self.o_mem_stray.eq(self.i_mem_response & ~mem_pending),
+            self.o_ext_stray.eq(self.i_ext_response & ~ext_pending),
+
+            q_head.eq(next_q_head),
+            q_tail.eq(next_q_tail),
+            q_level.eq(next_q_level),
+            r_count.eq(next_count),
+            r_response_count.eq(
+                r_response_count + mem_hit + ext_hit),
+            r_stray_count.eq(
+                r_stray_count +
+                (self.i_mem_response & ~mem_pending) +
+                (self.i_ext_response & ~ext_pending)),
+        ]
+
+        with m.If(s_admit):
+            m.d.sync += [
+                slot_valid[alloc_idx].eq(1),
+                slot_ready[alloc_idx].eq(0),
+                slot_source[alloc_idx].eq(self.i_req_source),
+                slot_id[alloc_idx].eq(r_next_id),
+                slot_addr[alloc_idx].eq(self.i_req_addr),
+                slot_born[alloc_idx].eq(r_born_next),
+                r_next_id.eq(r_next_id + 1),
+                r_born_next.eq(r_born_next + 1),
+                r_sent_count.eq(r_sent_count + 1),
+            ]
+            with m.If(self.i_req_source == self.MEM):
+                m.d.sync += r_mem_sent_count.eq(r_mem_sent_count + 1)
+            with m.Else():
+                m.d.sync += r_ext_sent_count.eq(r_ext_sent_count + 1)
+
+        with m.If(s_cancel_request):
+            m.d.sync += r_cancel_count.eq(r_cancel_count + 1)
+
+        with m.If(mem_hit):
+            m.d.sync += [
+                slot_ready[mem_match].eq(1),
+                slot_data[mem_match].eq(self.i_mem_data),
+                ready_q[q_tail].eq(mem_match),
+                r_mem_response_count.eq(r_mem_response_count + 1),
+            ]
+
+        with m.If(ext_hit):
+            m.d.sync += [
+                slot_ready[ext_match].eq(1),
+                slot_data[ext_match].eq(self.i_ext_data),
+                ready_q[ext_queue_index].eq(ext_match),
+                r_ext_response_count.eq(r_ext_response_count + 1),
+            ]
+
+        with m.If(self.i_mem_response & ~mem_pending):
+            m.d.sync += r_mem_stray_count.eq(r_mem_stray_count + 1)
+        with m.If(self.i_ext_response & ~ext_pending):
+            m.d.sync += r_ext_stray_count.eq(r_ext_stray_count + 1)
+
+        with m.If(s_take):
+            m.d.sync += [
+                slot_valid[head_slot].eq(0),
+                slot_ready[head_slot].eq(0),
+                r_take_count.eq(r_take_count + 1),
+            ]
+            with m.If(slot_source[head_slot] == self.MEM):
+                m.d.sync += r_mem_take_count.eq(r_mem_take_count + 1)
+            with m.Else():
+                m.d.sync += r_ext_take_count.eq(r_ext_take_count + 1)
+
+        return m
+
+
 class BusArbiter(wiring.Component):
     class Dir(enum.Enum, shape=1):
         LD  = 0b0
@@ -99,7 +384,7 @@ class BusArbiter(wiring.Component):
 
     Addr = InstructionDecoder.Addr
 
-    def __init__(self):
+    def __init__(self, *, read_depth=4, read_id_bits=8):
         super().__init__({
             "i_pc":   In(16),
             "i_w":    In(13),
@@ -127,7 +412,54 @@ class BusArbiter(wiring.Component):
             "o_ext_re":   Out(1),
             "o_ext_data": Out(16),
             "o_ext_we":   Out(1),
+
+            # Transaction-safe read-return observation interface.  The legacy
+            # o_data path remains the cycle-accurate source mux used by the
+            # original CoreFSM; o_read_* is the identity-preserving return
+            # channel for delayed/independent sources and slow consumers.
+            "i_read_take":      In(1),
+            "i_read_cancel":    In(1),
+            "i_mem_response":   In(1),
+            "i_ext_response":   In(1),
+
+            "o_read_req_ready":     Out(1),
+            "o_read_valid":         Out(1),
+            "o_read_data":          Out(16),
+            "o_read_source":        Out(1),
+            "o_read_id":            Out(read_id_bits),
+            "o_read_addr":          Out(16),
+            "o_read_sent":          Out(1),
+            "o_read_mem_sent":      Out(1),
+            "o_read_ext_sent":      Out(1),
+            "o_read_response":      Out(1),
+            "o_read_mem_response":  Out(1),
+            "o_read_ext_response":  Out(1),
+            "o_read_taken":         Out(1),
+            "o_read_cancelled":     Out(1),
+            "o_read_stray":         Out(1),
+            "o_read_mem_stray":     Out(1),
+            "o_read_ext_stray":     Out(1),
+            "o_read_level":         Out(range(read_depth + 1)),
+            "o_read_inflight":      Out(range(read_depth + 1)),
+            "o_read_sent_count":    Out(16),
+            "o_read_mem_sent_count": Out(16),
+            "o_read_ext_sent_count": Out(16),
+            "o_read_response_count": Out(16),
+            "o_read_mem_response_count": Out(16),
+            "o_read_ext_response_count": Out(16),
+            "o_read_take_count":    Out(16),
+            "o_read_mem_take_count": Out(16),
+            "o_read_ext_take_count": Out(16),
+            "o_read_cancel_count":  Out(16),
+            "o_read_stray_count":   Out(16),
+            "o_read_mem_stray_count": Out(16),
+            "o_read_ext_stray_count": Out(16),
         })
+
+        self.read_depth = read_depth
+        self.read_id_bits = read_id_bits
+        self.m_read_tracker = ReadReturnTracker(
+            depth=read_depth, id_bits=read_id_bits)
 
     def elaborate(self, platform):
         m = Module()
@@ -162,6 +494,60 @@ class BusArbiter(wiring.Component):
         m.d.comb += self.o_mem_data.eq(self.i_data)
         m.d.comb += self.o_ext_data.eq(self.i_data)
         m.d.comb += self.o_data.eq(Mux(r_xbus, self.i_ext_data, self.i_mem_data))
+
+        # The transaction tracker observes real data-read grants.  Instruction
+        # fetches use c_pc and the same address mux, but are not read-return
+        # transactions for the two data sources.
+        m.submodules.read_tracker = rt = self.m_read_tracker
+        s_data_read = (self.c_en &
+                        (self.c_dir == self.Dir.LD) &
+                        ~self.c_pc)
+        m.d.comb += [
+            rt.i_req_valid.eq(s_data_read),
+            rt.i_req_source.eq(self.c_xbus),
+            rt.i_req_addr.eq(self.o_bus_addr),
+            rt.i_cancel.eq(self.i_read_cancel),
+            rt.i_mem_response.eq(self.i_mem_response),
+            rt.i_ext_response.eq(self.i_ext_response),
+            rt.i_mem_data.eq(self.i_mem_data),
+            rt.i_ext_data.eq(self.i_ext_data),
+            rt.i_take.eq(self.i_read_take),
+
+            self.o_read_req_ready.eq(rt.o_req_ready),
+            self.o_read_valid.eq(rt.o_valid),
+            self.o_read_data.eq(rt.o_data),
+            self.o_read_source.eq(rt.o_source),
+            self.o_read_id.eq(rt.o_id),
+            self.o_read_addr.eq(rt.o_addr),
+
+            self.o_read_sent.eq(rt.o_sent),
+            self.o_read_mem_sent.eq(rt.o_mem_sent),
+            self.o_read_ext_sent.eq(rt.o_ext_sent),
+            self.o_read_response.eq(rt.o_response),
+            self.o_read_mem_response.eq(rt.o_mem_response),
+            self.o_read_ext_response.eq(rt.o_ext_response),
+            self.o_read_taken.eq(rt.o_taken),
+            self.o_read_cancelled.eq(rt.o_cancelled),
+            self.o_read_stray.eq(rt.o_stray),
+            self.o_read_mem_stray.eq(rt.o_mem_stray),
+            self.o_read_ext_stray.eq(rt.o_ext_stray),
+            self.o_read_level.eq(rt.o_level),
+            self.o_read_inflight.eq(rt.o_inflight),
+
+            self.o_read_sent_count.eq(rt.o_sent_count),
+            self.o_read_mem_sent_count.eq(rt.o_mem_sent_count),
+            self.o_read_ext_sent_count.eq(rt.o_ext_sent_count),
+            self.o_read_response_count.eq(rt.o_response_count),
+            self.o_read_mem_response_count.eq(rt.o_mem_response_count),
+            self.o_read_ext_response_count.eq(rt.o_ext_response_count),
+            self.o_read_take_count.eq(rt.o_take_count),
+            self.o_read_mem_take_count.eq(rt.o_mem_take_count),
+            self.o_read_ext_take_count.eq(rt.o_ext_take_count),
+            self.o_read_cancel_count.eq(rt.o_cancel_count),
+            self.o_read_stray_count.eq(rt.o_stray_count),
+            self.o_read_mem_stray_count.eq(rt.o_mem_stray_count),
+            self.o_read_ext_stray_count.eq(rt.o_ext_stray_count),
+        ]
 
         return m
 
