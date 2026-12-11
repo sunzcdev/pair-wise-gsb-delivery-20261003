@@ -6,7 +6,13 @@ from .decoder import InstructionDecoder
 from .alsru import ALSRU
 
 
-__all__ = ["ProgramCounter", "CondSelector", "ShiftSequencer", "BusArbiter", "CoreFSM"]
+__all__ = ["ProgramCounter", "CondSelector", "ConditionTracker", "ConditionView",
+           "ShiftSequencer", "BusArbiter", "CoreFSM"]
+
+
+class FlagsLayout(data.StructLayout):
+    def __init__(self):
+        super().__init__({"z": 1, "s": 1, "c": 1, "v": 1})
 
 
 class ProgramCounter(wiring.Component):
@@ -61,6 +67,147 @@ class CondSelector(wiring.Component):
             with m.Case(self.Cond.A):
                 m.d.comb += self.o_flag.eq(1)
 
+        return m
+
+
+class ConditionTracker(wiring.Component):
+    """Condition-flag retirement and in-flight tracking.
+
+    The ALSRU always presents a fresh combination of ``z``, ``s``, ``c`` and
+    ``v`` for whatever its inputs happen to be this cycle.  Two different
+    computations may produce the same data word -- e.g. ``0+0`` and
+    ``255+1`` (modulo 2**n) both leave a zero in the destination -- while
+    carrying different condition state (no carry vs. carry).  A debug port
+    that merely watched the ALSRU output could not tell which condition
+    state is architecturally visible, and, on a processor that can stall or
+    retire (flush) instructions, could even expose state of a computation
+    that never completed.
+
+    This component keeps the condition state that is actually visible to a
+    branch together with a bounded history of the condition state still in
+    flight.  Every candidate condition is presented together with a write
+    strobe; the meaning of a cycle is then one of three architecturally
+    distinct cases:
+
+    * **flag-retaining, legal operation** (``i_valid`` low): the operation
+      completes but does not own the condition flags (e.g. a load or a
+      move).  The visible flags are held verbatim;
+    * **flag-writing operation** (``i_valid`` high, ``i_cancel`` low): the
+      operation completes and owns the flags.  Writing the very same values
+      is still an update: the debug history records it as a distinct event;
+    * **canceled operation** (``i_cancel`` high): the operation was flushed
+      and never retired.  Its candidate state is dropped and must never
+      alter either the visible flags or the history.
+
+    While the downstream side is stalled (``i_stall`` high) the newest
+    visible state is held: an in-flight equal-valued computation cannot
+    change the branch direction early, and the history cannot grow beyond
+    the in-flight capacity (two entries).  After the stall is released, the
+    first legal flag-writing operation is again handled purely by its own
+    operation rules.  Every retired condition becomes queryable through
+    :py:attr:`o_flags` no more than two enabled clock edges after it was
+    committed.
+    """
+
+    # At most two condition states are ever in flight at the same time.
+    depth = 2
+
+    def __init__(self, depth=None):
+        depth = self.depth if depth is None else depth
+        if depth < 1:
+            raise ValueError("ConditionTracker depth must be at least 1")
+        self.depth = depth
+        flags_layout = FlagsLayout()
+
+        super().__init__({
+            # Candidate condition state computed this cycle.
+            "i_flags":  In(flags_layout),
+            # The candidate belongs to an operation that completes this cycle.
+            "i_valid":  In(1),
+            # The completed operation is flushed; its candidate is discarded.
+            "i_cancel": In(1),
+            # Downstream back-pressure: freeze retirement and the history.
+            "i_stall":  In(1),
+
+            # The most recently *retired* condition state, i.e. the state a
+            # branch issued now must consume.
+            "o_flags":  Out(flags_layout),
+            # Number of condition states retained in the debug history, from
+            # 0 (empty) to ``depth`` (full).  Bounded by in-flight capacity;
+            # it never grows with the number of cycles executed.
+            "o_level":  Out(range(depth + 1)),
+            # Retained history, newest at entry 0; entries below ``o_level``
+            # are valid and the oldest valid entry sits at ``o_level - 1``.
+            "o_history": Out(flags_layout).array(depth),
+            # A retired condition-writing event occurred this clock edge.
+            "o_update": Out(1),
+        })
+
+    def elaborate(self, platform):
+        m = Module()
+
+        r_flags = Signal(FlagsLayout())
+        r_level = Signal(range(self.depth + 1))
+        r_queue = [Signal(FlagsLayout(), name=f"r_entry_{index}")
+                   for index in range(self.depth)]
+
+        write = self.i_valid & ~self.i_cancel & ~self.i_stall
+
+        with m.If(write):
+            m.d.sync += r_flags.eq(self.i_flags)
+        m.d.comb += self.o_flags.eq(r_flags)
+        m.d.comb += self.o_update.eq(write)
+
+        # Bounded shift-register history, newest at the head (entry 0).  On
+        # every retirement the newly committed state enters the head and every
+        # retained entry shifts one slot toward the tail; the oldest entry is
+        # dropped once the in-flight capacity is exhausted.  The head is fed
+        # from the candidate itself, so the first retirement does not pick up
+        # reset state.  Stalls and flushes never move the register, so its
+        # depth -- and only its depth -- bounds the retained history.
+        with m.If(write):
+            m.d.sync += r_queue[0].eq(self.i_flags)
+            for index in range(1, self.depth):
+                m.d.sync += r_queue[index].eq(r_queue[index - 1])
+            with m.If(r_level < self.depth):
+                m.d.sync += r_level.eq(r_level + 1)
+
+        for index, entry in enumerate(r_queue):
+            m.d.comb += self.o_history[index].eq(entry)
+        m.d.comb += self.o_level.eq(r_level)
+
+        return m
+
+
+class ConditionView(wiring.Component):
+    """Evaluate a branch condition against only retired condition state.
+
+    This wraps :class:`CondSelector` so that the condition decision is made
+    from the flags exposed by a :class:`ConditionTracker` rather than from
+    the ALSRU's instantaneous, possibly uncommitted, output.  The condition
+    encodings and the truth table are exactly those of :class:`CondSelector`,
+    preserving the architectural definitions of zero, sign, carry and
+    overflow for sequential execution.
+    """
+
+    Cond = InstructionDecoder.Cond
+
+    def __init__(self):
+        super().__init__({
+            "i_flags": In(FlagsLayout()),
+            "c_cond":  In(self.Cond),
+            "o_flag":  Out(1),
+        })
+        self.m_selector = CondSelector()
+
+    def elaborate(self, platform):
+        m = Module()
+        m.submodules.selector = selector = self.m_selector
+        m.d.comb += [
+            selector.i_f.eq(self.i_flags),
+            selector.c_cond.eq(self.c_cond),
+            self.o_flag.eq(selector.o_flag),
+        ]
         return m
 
 
@@ -193,6 +340,21 @@ class CoreFSM(wiring.Component):
             "o_ext_re":   Out(1),
             "o_ext_data": Out(16),
             "o_ext_we":   Out(1),
+
+            # Debug condition-state retirement interface.  ``o_cond_flags`` is
+            # the most recently retired condition state (the only state a
+            # branch may observe); ``o_cond_level``/``o_cond_history`` give the
+            # bounded in-flight history and ``o_cond_update`` strobes every
+            # actual flag-writing retirement, including ones that rewrite the
+            # same values.  ``i_stall`` freezes retirement/history for debug
+            # back-pressure and ``i_cancel`` discards the candidate of a flush.
+            "o_cond_flags":   Out(data.StructLayout({"z": 1, "s": 1, "c": 1, "v": 1})),
+            "o_cond_history": Out(data.StructLayout({"z": 1, "s": 1, "c": 1, "v": 1})
+                                  ).array(ConditionTracker.depth),
+            "o_cond_level":   Out(range(ConditionTracker.depth + 1)),
+            "o_cond_update":  Out(1),
+            "i_stall":        In(1),
+            "i_cancel":       In(1),
         })
 
         self.m_pc    = ProgramCounter(reset_pc)
@@ -201,6 +363,7 @@ class CoreFSM(wiring.Component):
         self.m_arb   = BusArbiter()
         self.m_alsru = ALSRU(width=16)
         self.m_shift = ShiftSequencer()
+        self.m_cond  = ConditionTracker()
 
         self.mem_data = mem_data
 
@@ -290,6 +453,45 @@ class CoreFSM(wiring.Component):
             m_shift.i_shamt.eq(self.s_b),
         ]
 
+        # Debug condition-state retirement.  The tracker is driven strictly
+        # from the actual retirement point: an instruction owns the condition
+        # flags only when it reaches EXECUTE, completes that cycle and belongs
+        # to an ALU class.  A flush (``i_cancel``) drops the candidate, a
+        # flag-retaining instruction presents no candidate, and a flag-writing
+        # instruction that recomputes the same values still produces an
+        # explicit update event.  The branch path above keeps using the
+        # architectural ``r_f`` register, so ordinary instruction timing is
+        # unchanged.
+        m.submodules.cond = m_cond = self.m_cond
+        s_cond_write = Signal()
+        s_execute = Signal()
+        # Only the ALU classes actually own the result flags: logic (opcode
+        # prefix 0000), arithmetic (0001) and shifts (0010).  Decode the
+        # latched, retiring instruction directly so that flag-retaining legal
+        # operations such as NOP/J/LD -- whose decoder controls carry harmless
+        # defaults -- are never mistaken for flag writers, and skipped
+        # instructions, which never reach EXECUTE, are never observed at all.
+        s_alu_class = Signal()
+        m.d.comb += s_alu_class.eq(self.r_insn[13:16] == 0)
+        with m.If(self.o_done & s_execute & s_alu_class):
+            m.d.comb += [
+                s_cond_write.eq(1),
+                m_cond.i_flags.z.eq(m_alsru.o_z),
+                m_cond.i_flags.s.eq(m_alsru.o_s),
+                m_cond.i_flags.c.eq(m_alsru.o_c),
+                m_cond.i_flags.v.eq(m_alsru.o_v),
+            ]
+        m.d.comb += [
+            m_cond.i_valid.eq(s_cond_write),
+            m_cond.i_cancel.eq(self.i_cancel),
+            m_cond.i_stall.eq(self.i_stall),
+            self.o_cond_flags.eq(m_cond.o_flags),
+            self.o_cond_level.eq(m_cond.o_level),
+            self.o_cond_update.eq(m_cond.o_update),
+        ]
+        for index in range(ConditionTracker.depth):
+            m.d.comb += self.o_cond_history[index].eq(m_cond.o_history[index])
+
         dec_ld_a = m_dec.LdAStruct(m_dec.o_ld_a)
         with m.Switch(dec_ld_a.mux):
             with m.Case(m_dec.OpAMux.ZERO):
@@ -352,6 +554,10 @@ class CoreFSM(wiring.Component):
                 m.next = "EXECUTE"
 
             with m.State("EXECUTE"):
+                # Skipped instructions (EXTI and the default encoding) never
+                # reach this state, so anything retiring here is a real,
+                # architecturally accepted operation.
+                m.d.comb += s_execute.eq(1)
                 m.d.comb += m_arb.c_dir.eq(m_arb.Dir.ST)
                 m.d.comb += m_arb.c_addr.eq(dec_st_r.addr)
                 with m.Switch(dec_st_r.addr):
