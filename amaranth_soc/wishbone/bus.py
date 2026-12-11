@@ -467,6 +467,11 @@ class Arbiter(wiring.Component):
         super().__init__({"bus": Out(Signature(addr_width=addr_width, data_width=data_width,
                                                granularity=granularity, features=features))})
         self._intrs = []
+        # Diagnostic view of the initiator currently granted the bus. Allocated up front so a
+        # passive monitor can connect before elaboration; driven during :meth:`elaborate`. It is
+        # not part of the bus signature and never drives the arbitration. The signal is widened in
+        # :meth:`add` to index every initiator, so connect to it after all initiators are added.
+        self.grant = Signal(name="grant")
 
     def add(self, intr_bus):
         """Add an initiator bus to the arbiter.
@@ -488,13 +493,18 @@ class Arbiter(wiring.Component):
             raise ValueError(f"Initiator bus has data width {intr_bus.data_width}, which is not "
                              f"the same as arbiter data width {self.bus.data_width}")
         self._intrs.append(intr_bus)
+        # Widen the diagnostic grant to index every initiator.
+        self.grant = Signal(range(len(self._intrs)), name="grant")
 
     def elaborate(self, platform):
         m = Module()
 
         requests = Signal(len(self._intrs))
         grant    = Signal(range(len(self._intrs)))
-        m.d.comb += requests.eq(Cat(intr_bus.cyc for intr_bus in self._intrs))
+        m.d.comb += [
+            requests.eq(Cat(intr_bus.cyc for intr_bus in self._intrs)),
+            self.grant.eq(grant),
+        ]
 
         with m.If(~self.bus.cyc):
             with m.Switch(grant):

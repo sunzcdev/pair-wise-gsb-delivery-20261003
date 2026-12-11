@@ -896,3 +896,33 @@ class ArbiterSimulationTestCase(unittest.TestCase):
         sim.add_testbench(testbench)
         with sim.write_vcd(vcd_file="test.vcd"):
             sim.run()
+
+    def test_grant_diagnostic(self):
+        dut = wishbone.Arbiter(addr_width=30, data_width=32)
+        sig = wishbone.Signature(addr_width=30, data_width=32)
+        intr_1 = sig.create(path=("intr_1",))
+        dut.add(intr_1)
+        intr_2 = sig.create(path=("intr_2",))
+        dut.add(intr_2)
+        # The diagnostic grant is wide enough to index every initiator.
+        self.assertEqual(len(dut.grant), 1)
+
+        async def testbench(ctx):
+            # No requests: the grant index is present but no bus cycle is active.
+            self.assertEqual(ctx.get(dut.bus.cyc), 0)
+
+            ctx.set(intr_1.cyc, 1)
+            ctx.set(intr_2.cyc, 1)
+            ctx.set(dut.bus.ack, 1)
+            self.assertEqual(ctx.get(dut.grant), 0)
+
+            ctx.set(intr_1.cyc, 0)
+            await ctx.tick()
+            self.assertEqual(ctx.get(dut.grant), 1)
+            self.assertEqual(ctx.get(intr_2.ack), 1)
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        with sim.write_vcd(vcd_file="test.vcd"):
+            sim.run()
