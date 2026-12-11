@@ -499,6 +499,11 @@ class Dimensions:
             elif isinstance(index, bool):
                 return 1 if index else 0
             elif isinstance(index, Const):
+                if index.hasUndeterminedBits:
+                    # The numeric payload of an 'x'/'z' constant is meaningless, so using it as
+                    # a slice index would silently select an unrelated bit.
+                    raise ParseException(
+                        f"Slice index is not fully determined, it contains 'x'/'z' bits: {index}")
                 return index.value
             return None
 
@@ -1181,31 +1186,47 @@ class Const(Expression):
     _valuePat = re.compile(r"(?:(-)?(\d+)?'([bdoh]))?([\da-f_zx\?]+)", re.RegexFlag.IGNORECASE)
 
 
-    def __init__(self, value: str | int | bool, size: Optional[int] = None, *, frameDepth: int):
+    def __init__(self, value: str | int | bool, size: Optional[int] = None, *,
+                 frameDepth: int, zMask: int = 0, xMask: int = 0):
         super().__init__(frameDepth + 1)
 
-        zMask = 0
-        xMask = 0
         if isinstance(value, str):
             if size is not None:
                 raise ParseException("Size should not be specified for string value")
-            self.value, zMask, xMask, size = Const._ParseStringValue(value)
+            value, zMask, xMask, size = Const._ParseStringValue(value)
         elif isinstance(value, bool):
-            self.value = 1 if value else 0
+            value = 1 if value else 0
             size = 1
-        else:
-            self.value = value
+        # A plain integer value is used as the known-bit payload; zMask/xMask may be supplied
+        # when a four-state constant is folded through a slice.
+
+        self._InitBitPattern(value, zMask, xMask, size)
+
+
+    def _InitBitPattern(self, value: int, zMask: int, xMask: int,
+                        size: Optional[int]):
+        """Initialize the constant from its numeric payload and four-state masks.
+
+        Bit position ``i`` of ``value``/``zMask``/``xMask`` corresponds to Verilog bit
+        ``[i]`` of the declared ``[size-1:0]`` vector.
+        """
+        self.value = value
+        self.zMask = zMask
+        self.xMask = xMask
+
+        if value < 0 and (zMask != 0 or xMask != 0):
+            raise ParseException(
+                "Negative constant cannot contain 'x' or 'z' bits; declare the sign and the "
+                "four-state pattern as separate expressions")
 
         self.valueSize = Const.GetMinValueBits(self.value)
 
         if zMask != 0:
-            self.zMask = zMask
             maskSize = Const._GetMsbIndex(self.zMask) + 1
             if maskSize > self.valueSize:
                 self.valueSize = maskSize
 
         if xMask != 0:
-            self.xMask = xMask
             maskSize = Const._GetMsbIndex(self.xMask) + 1
             if maskSize > self.valueSize:
                 self.valueSize = maskSize
@@ -1213,6 +1234,10 @@ class Const(Expression):
         if size is None:
             size = self.valueSize
             self.isUnboundSize = True
+        else:
+            if size <= 0:
+                raise ParseException(f"Constant size should be positive: {size}")
+            self.isUnboundSize = False
         self.dims = Dimensions.Vector(size)
 
         if not self.isUnboundSize and self.valueSize > len(self.dims):
@@ -1220,7 +1245,90 @@ class Const(Expression):
                 f"Constant explicit size less than value required size: "
                 f"{len(self.dims)} < {self.valueSize}")
 
-        self.strValue = f"Const({self.value})"
+        if self.hasUndeterminedBits:
+            # Keep the real four-state pattern in diagnostics so a shortened observation range
+            # still reports whether it contains 'x'/'z' bits instead of looking like plain zero.
+            self.strValue = f"Const({self.FormatLiteral()})"
+        else:
+            self.strValue = f"Const({self.value})"
+
+
+    @property
+    def hasUndeterminedBits(self) -> bool:
+        """True if any bit of the constant is in the high-impedance ('z') or unknown ('x') state."""
+        return self.zMask != 0 or self.xMask != 0
+
+
+    @property
+    def hasZBits(self) -> bool:
+        """True if the constant contains at least one high-impedance ('z') bit."""
+        return self.zMask != 0
+
+
+    @property
+    def hasXBits(self) -> bool:
+        """True if the constant contains at least one unknown ('x') bit."""
+        return self.xMask != 0
+
+
+    def GetBitState(self, index: int) -> str:
+        """Return the Verilog four-state character ('0', '1', 'x' or 'z') of one bit.
+
+        ``index`` is the zero-based bit position (LSB is 0), matching the constant vector.
+        """
+        if index < 0:
+            raise ParseException(f"Negative constant bit index: {index}")
+        mask = 1 << index
+        if self.zMask & mask:
+            return "z"
+        if self.xMask & mask:
+            return "x"
+        return "1" if self.value & mask else "0"
+
+
+    @property
+    def _renderWidth(self) -> int:
+        """Number of bits emitted in the literal text.
+
+        Size-bound constants are rendered at their declared width so leading determined zero
+        bits above the significant payload stay visible (and diagnostics keep the shortened
+        range shape). Unbound constants use the minimal width covering the bit pattern.
+        """
+        if self.isUnboundSize:
+            return self.valueSize
+        return len(self.dims)
+
+
+    def FormatBitPattern(self) -> str:
+        """Format the constant as a Verilog binary literal carrying its x/z bits."""
+        return Const._FormatBitPattern(self.value, self.zMask, self.xMask, self._renderWidth,
+                                       unbound=self.isUnboundSize)
+
+
+    @staticmethod
+    def _FormatBitPattern(value: int, zMask: int, xMask: int, width: int,
+                          unbound: bool = False) -> str:
+        prefix = "" if unbound else str(width)
+        result = f"{prefix}'b"
+        for i in range(width - 1, -1, -1):
+            mask = 1 << i
+            if zMask & mask != 0:
+                result += "z"
+            elif xMask & mask != 0:
+                result += "x"
+            elif value & mask != 0:
+                result += "1"
+            else:
+                result += "0"
+        return result
+
+
+    def FormatLiteral(self) -> str:
+        """Render the constant as Verilog literal text (without any surrounding context)."""
+        if not self.hasUndeterminedBits:
+            return (f"{'-' if self.value < 0 else ''}"
+                    f"{'' if self.isUnboundSize else len(self.dims)}'h{abs(self.value):x}")
+        return f"{'-' if self.value < 0 else ''}{self.FormatBitPattern()}"
 
 
     def __getitem__(self, s):
@@ -1235,29 +1343,23 @@ class Const(Expression):
             index, size = slice
         if index < 0:
             raise ParseException(f"Negative index for constant slice: {index}")
+        if size <= 0:
+            raise ParseException(f"Bad constant slice range: {s}")
         if not self.isUnboundSize:
             # Validate range
             self.dims.Slice(s)
         mask = (1 << size) - 1
-        return Const((self.value >> index) & mask, size, frameDepth=1)
+        # Fold the four-state masks together with the numeric payload so selecting a single
+        # 'x'/'z' bit (or a range containing such bits) keeps its meaning instead of collapsing
+        # to a determined zero. The selected range is renormalized to a [size-1:0] vector, exactly
+        # like the numeric payload shift below.
+        return Const((self.value >> index) & mask, size, frameDepth=1,
+                     zMask=(self.zMask >> index) & mask,
+                     xMask=(self.xMask >> index) & mask)
 
 
     def Render(self, ctx: RenderCtx):
-        if self.zMask == 0 and self.xMask == 0:
-            ctx.Write(f"{'-' if self.value < 0 else ''}{'' if self.isUnboundSize else len(self.dims)}'h{abs(self.value):x}")
-        else:
-            # Render binary form
-            ctx.Write(f"{'-' if self.value < 0 else ''}{'' if self.isUnboundSize else len(self.dims)}'b")
-            for i in range(self.valueSize - 1, -1, -1):
-                mask = 1 << i
-                if self.zMask & mask != 0:
-                    ctx.Write("z")
-                elif self.xMask & mask != 0:
-                    ctx.Write("x")
-                elif self.value & mask != 0:
-                    ctx.Write("1")
-                else:
-                    ctx.Write("0")
+        ctx.Write(self.FormatLiteral())
 
 
     @staticmethod
@@ -1364,17 +1466,18 @@ class Const(Expression):
         if groups[0] is not None:
             value = -value
 
-        if size is not None and base != 10 and (leftmostDigit == "z" or leftmostDigit == "x"):
-            # Leftmost bits should be filled with `z` or `x` if explicitly specified size is greater
-            # than the specified value and leftmost digit is `z` or `x`
+        if size is not None and base != 10 and leftmostDigit in ("z", "x", "?"):
+            # Leftmost bits should be filled with `z`/`?` or `x` if the explicitly specified size
+            # is greater than the digit payload and the leftmost digit is an undetermined state
+            # (`?` is a Verilog alias for `z`).
             valueSize = numDigits * digitBits
             if valueSize < size:
                 for i in range(valueSize, size):
                     mask = 1 << i
-                    if leftmostDigit == "z":
-                        zMask |= mask
-                    else:
+                    if leftmostDigit == "x":
                         xMask |= mask
+                    else:
+                        zMask |= mask
 
         return value, zMask, xMask, size
 

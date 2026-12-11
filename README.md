@@ -364,7 +364,7 @@ result <<= concat(w1, w2, w3[7:5])
 ```python
 # Verilog-style string declaration
 hex_const = const("5'ha")       # 5-bit hex: 5'h0a
-wide_const = const("16'hxz2")   # 16'bxxxx_zzzz_0000_0010
+wide_const = const("16'hxz2")   # 16'bxxxxxxxx_zzzz_0010
 
 # Python numeric declaration
 dec_const = const(0xaa, 8)      # 8-bit 0xaa
@@ -386,6 +386,34 @@ situation.
 unsized = const("'h800")
 otherUnsized = const(someIntValue)
 ```
+
+#### Four-state constants (`x` and `z`)
+
+Verilog four-state literals keep their `x` (unknown) and `z` (high-impedance) bits through
+GateForge's constant folding:
+
+```python
+ctl = const("4'b1xz0")          # renders: 4'b1xz0
+ctl[3]                          # folds to 1'h1
+ctl[2]                          # folds to 1'bx  (not 1'h0)
+ctl[1]                          # folds to 1'bz  (not 1'h0)
+ctl[0]                          # folds to 1'h0   (a genuinely determined zero)
+ctl[2:1]                        # folds to 2'bxz
+concat(ctl[3], ctl[1])          # renders: {1'h1, 1'bz}
+ctl[2:1].signed                 # renders: $signed(2'bxz)
+```
+
+The same bit pattern is preserved when the constant is sliced, concatenated from non-adjacent
+fields, given a wider explicit declaration (`const("8'b1xz0")` renders `8'b00001xz0`), or read
+in a signed context. Text diagnostics (`str(constant)`) include the folded binary pattern, so a
+shortened observation range such as `Const(1'bz)` stays distinguishable from a determined
+`Const(0)`. `?` is accepted as an alias for `z`, including upper-bit filling of an explicitly
+sized literal.
+
+A determined value that does not fit the declared width still raises the original
+`Constant explicit size less than value required size` error, while a legal explicit zero such as
+`const(0, 4)` still renders `4'h0`. An `x`/`z` constant must not be used as a slice index because
+its numeric payload would select an unrelated bit.
 
 ### Concatenation rules
 
