@@ -532,6 +532,24 @@ from pyxhdl import xutils as XU
 XU.select(A, range(0, 8, 2))
 ```
 
+In-place element/row updates of an array are supported and only affect the selected
+location:
+
+```Python
+# Clears the index 1 element of an array, leaving the other elements untouched.
+BANK_DATA[PURGE_BANK] = 0
+```
+
+The cleared values are correct, but the plain array readback alone cannot tell *which*
+location was really cleared, whether a same-cycle write was accepted, where it went, or
+whether a zero is a legal data value or an empty slot. When that information is needed,
+the pattern to use is to keep dedicated per-location state (a count/valid bit per group)
+and per-cycle strobe outputs for the write and the clear, instead of inferring them from
+the stored values. The [Sample Banks](https://github.com/davidel/pyxhdl/blob/main/examples/utils/sample_banks.py)
+example shows the full contract (independent per-bank clear/accept in the same cycle,
+same-bank clear-and-accept, legal zero versus empty, out-of-shape indices, and the
+published sample keeping its identity while the reader stalls).
+
 ## Creating Modules/Entities
 
 Creating a module/entity with *PyHDL* is simply a matter of defining a new class inheriting
@@ -1520,8 +1538,9 @@ $ python3 -m pyxhdl.tools.verify --inputs generated_output.vhd --backend vhdl --
 ## Unit Testing Tool
 
 *PyXHDL* modules are encouraged to have a *Test* entity/module declared within the
-same file, to unit test the module (see the [ALU](https://github.com/davidel/pyxhdl/blob/main/examples/utils/alu.py)
-or the [FIFO](https://github.com/davidel/pyxhdl/blob/main/examples/utils/fifo.py)
+same file, to unit test the module (see the [ALU](https://github.com/davidel/pyxhdl/blob/main/examples/utils/alu.py),
+the [FIFO](https://github.com/davidel/pyxhdl/blob/main/examples/utils/fifo.py) or the
+[Sample Banks](https://github.com/davidel/pyxhdl/blob/main/examples/utils/sample_banks.py)
 examples for reference).
 
 A script is provided to automatically generate the HDL code (both VHDL and Verilog) and
