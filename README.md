@@ -26,6 +26,7 @@ If you are using PyCacheGen for an academic publication, please cite the followi
 - Supports write back and write through which can both be combined with write allocate and write no-allocate
 - Supports the FIFO, LRU, tree-based PLRU and MRU based PLRU replacement policies
 - Read and write hits can be answered within one cycle
+- Per-set refill tracking (`RefillTracker`) provides a verifiable hit qualification and the final tag of the line that is really readable, so a recycled tag can never briefly impersonate a hit during a direct-mapped replacement
 - Uses critical word first for read misses
 - Caches with a block size greater than 1 can take advantage of bigger backend data widths
 - Offers priority and round robin arbiters for generating multiple memory ports

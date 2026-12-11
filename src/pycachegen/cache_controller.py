@@ -9,6 +9,7 @@ from .cache_config import InternalCacheConfig
 from .interfaces import (
     CacheStoreSignature,
     DirectorySignature,
+    RefillTrackerSignature,
     ReplacementPolicySignature,
 )
 from .utils import one_hot_encode
@@ -41,6 +42,7 @@ class CacheController(wiring.Component):
                 "store": Out(CacheStoreSignature(config)),
                 "directory": Out(DirectorySignature(config)),
                 "repl_pol": Out(ReplacementPolicySignature(config)),
+                "refill_tracker": Out(RefillTrackerSignature(config)),
             }
         )
 
@@ -118,6 +120,17 @@ class CacheController(wiring.Component):
         read_block_next_state = Signal(States)
         # Whether we're still waiting for a read valid response from the BE
         read_block_awaiting_be_response = Signal()
+
+        # Refill tracker bookkeeping. refill_request is the combinational condition of a miss that actually
+        # replaces/refills a line (the write-no-allocate write miss path never allocates a line and thus does not
+        # start a refill). refill_start_pulse is the registered, single-cycle pulse derived from it.
+        refill_request = Signal()
+        refill_start_pulse = Signal()
+        # The tag that the active refill is filling the line for.
+        refill_tag = Signal(config.tag_width)
+        # Single-cycle pulse: it is only high in the cycle after the replacement was decided, never while the
+        # controller is busy in READ_BLOCK/WRITE_BACK. This avoids restarting the tracker on every refill beat.
+        m.d.sync += refill_start_pulse.eq(refill_request)
 
         # States.FLUSH_CACHE / States.FLUSH_BACKEND
         # index of the set to be flushed next
@@ -323,6 +336,8 @@ class CacheController(wiring.Component):
                             send_fe_request_to_lower_mem(States.READY)
                         with m.Else():
                             # In all other cases, we have to replace a block
+                            # Mark that this set starts a replacement/refill (turned into a one-cycle pulse below).
+                            m.d.comb += refill_request.eq(1)
                             # Update valid bit and tag
                             m.d.comb += [
                                 # read index is already set correctly
@@ -661,5 +676,52 @@ class CacheController(wiring.Component):
                         be_flush_requested.eq(0),
                         self.fe.flush_done.eq(1),
                     ]
+
+        # ------------------------------------------------------------------
+        # Refill tracker hookup.
+        #
+        # The tracker only observes the existing miss/refill flow; it never changes the FSM or the FE/BE behaviour.
+        # It exposes a verifiable hit qualification and the final tag of the line that is really readable.
+        # ------------------------------------------------------------------
+        rt = self.refill_tracker
+        # Query the set of the request currently presented at the frontend.
+        m.d.comb += [
+            rt.index.eq(fe_address_view.index),
+            rt.tag.eq(fe_address_view.tag),
+            rt.start_refill.eq(refill_start_pulse),
+        ]
+        # Feed the latched tag together with the start pulse so the tracker enters FILLING with the exact
+        # address of the line that is being refilled (the set index is still the same on this cycle).
+        with m.If(refill_start_pulse):
+            m.d.comb += rt.tag.eq(refill_tag)
+
+        # A later request for the same lower bits while the set is still busy marks the independent conflict state.
+        # The cache itself is blocking and finishes the current refill first, but the tracker still records that the
+        # recycled tag must not be mistaken for a hit.
+        m.d.comb += rt.conflict_request.eq(
+            (state == States.READY)
+            & self.fe.request_valid
+            & rt.in_flight
+            & (fe_address_view.index == rt.index)
+            & (fe_address_view.tag != rt.final_tag)
+        )
+
+        # Observe backend refill beats while a block is being read in.
+        last_read_block_write = read_block_write_counter == (config.be_word_multiplier - 1)
+        m.d.comb += [
+            rt.response_valid.eq((state == States.READ_BLOCK) & self.be.read_data_valid),
+            rt.response_index.eq(read_block_previous_address.index),
+            rt.response_tag.eq(refill_tag),
+            rt.response_last.eq(last_read_block_write),
+        ]
+
+        # Remember the tag of the most recently started refill so responses can be qualified against it.
+        # Latch it in the decision cycle; the single-cycle start pulse in the following cycle feeds the tracker,
+        # which then adopts the same tag exactly when it enters FILLING.
+        with m.If(refill_request):
+            m.d.sync += refill_tag.eq(fe_address_view.tag)
+
+        # A flush invalidates every tracked set.
+        m.d.comb += rt.flush.eq((state == States.FLUSH_CACHE) | (state == States.FLUSH_BACKEND))
 
         return m

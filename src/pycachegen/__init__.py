@@ -6,6 +6,7 @@ from pycachegen.cache_config import (
     WritePolicies,
 )
 from pycachegen.cache_wrapper import CacheWrapper
+from pycachegen.refill_tracker import RefillStates, RefillTracker
 from pycachegen.pulpissimo.cache_subsystem import (
     CacheSubsystem as PulpissimoCacheSubsystem,
 )
@@ -19,4 +20,6 @@ __all__ = [
     "CacheWrapper",
     "PulpissimoCacheSubsystem",
     "DelayConfig",
+    "RefillTracker",
+    "RefillStates",
 ]

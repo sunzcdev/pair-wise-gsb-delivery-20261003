@@ -127,6 +127,60 @@ class ReplacementPolicySignature(wiring.Signature):
         )
 
 
+class RefillTrackerSignature(wiring.Signature):
+    def __init__(self, config: InternalCacheConfig):
+        """Signature of the RefillTracker.
+
+        The RefillTracker keeps per-set bookkeeping about the status of an in-flight line refill/replacement. It is
+        used to decide whether a tag match is actually a *qualified* hit or just a stale (recycled) tag while a
+        direct-mapped replacement is still in progress.
+
+        Args:
+            config (InternalCacheConfig): Cache configuration.
+        """
+        self.num_sets = config.num_sets
+        self.index_width = config.index_width
+        self.tag_width = config.tag_width
+        super().__init__(
+            [
+                # combinational query port (indexed in the same way as the directory)
+                ("index", Out(self.index_width)),
+                ("tag", Out(self.tag_width)),
+                # pulse this for one cycle when a miss starts a replacement/refill for index/tag
+                ("start_refill", Out(1)),
+                # pulse this for one cycle when another address with the same lower bits arrives for a busy set
+                ("conflict_request", Out(1)),
+                # a backend refill beat is valid ...
+                ("response_valid", Out(1)),
+                # ... and belongs to this set/tag ...
+                ("response_index", Out(self.index_width)),
+                ("response_tag", Out(self.tag_width)),
+                # ... and is the last beat of the block refill
+                ("response_last", Out(1)),
+                # flush all sets back to the invalid state
+                ("flush", Out(1)),
+                # status of the queried set (see RefillStates)
+                ("state", In(2)),
+                # authoritative tag stored for the queried set (the full address is tag ++ index ++ word offset)
+                ("final_tag", In(self.tag_width)),
+                # whether the queried tag may really be served as a hit right now
+                ("qualified_hit", In(1)),
+                # whether the queried set currently has an active refill/replacement
+                ("in_flight", In(1)),
+                # whether any set currently has an active refill/replacement
+                ("busy", In(1)),
+            ]
+        )
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, RefillTrackerSignature)
+            and self.num_sets == other.num_sets
+            and self.index_width == other.index_width
+            and self.tag_width == other.tag_width
+        )
+
+
 class MemoryBusSignature(wiring.Signature):
     def __init__(self, address_width: int, data_width: int, bytes_per_word: int):
         """Signature of the memory bus used by the cache.

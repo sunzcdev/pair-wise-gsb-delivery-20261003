@@ -6,6 +6,7 @@ from .cache_config import InternalCacheConfig
 from .cache_controller import CacheController
 from .cache_directory import CacheDirectory
 from .cache_store import CacheStore
+from .refill_tracker import RefillTracker
 from .replacement_policy import ReplacementPolicy
 from .write_buffer import WriteBuffer
 
@@ -20,12 +21,17 @@ class Cache(wiring.Component):
             config (InternalCacheConfig): Configuration of the cache.
         """
         self.config = config
+        # Created here (and added as a submodule in elaborate()) so its status can be inspected before elaboration.
+        self.refill_tracker = RefillTracker(config)
 
         super().__init__(
             {
                 "fe": In(self.config.fe_signature),
                 "hit_o": Out(1),
                 "be": Out(self.config.be_signature),
+                # Verifiable hit qualification and final tag of the line that is really readable.
+                "qualified_hit_o": Out(1),
+                "final_tag_o": Out(self.config.tag_width),
             }
         )
 
@@ -44,6 +50,14 @@ class Cache(wiring.Component):
         wiring.connect(m, cache_controller.directory, directory.port)
         m.submodules.repl_pol = repl_pol = ReplacementPolicy(self.config)
         wiring.connect(m, cache_controller.repl_pol, repl_pol.port)
+
+        # Per-set refill/replacement tracking for verifiable hit qualification and final tags.
+        m.submodules.refill_tracker = refill_tracker = self.refill_tracker
+        wiring.connect(m, cache_controller.refill_tracker, refill_tracker.port)
+        m.d.comb += [
+            self.qualified_hit_o.eq(refill_tracker.port.qualified_hit),
+            self.final_tag_o.eq(refill_tracker.port.final_tag),
+        ]
 
         if self.config.write_buffer_size:
             # Create WriteBuffer and connect it to the CacheController and the BE

@@ -109,6 +109,12 @@ class CacheWrapper(wiring.Component):
         else:
             ports["be"] = Out(self.be_memory_bus_signature)
 
+        # Pre-create the cache modules (the same instances are added as submodules in elaborate()). The L1 cache is
+        # exposed as an attribute so its hit qualification and final tag outputs can be observed in tests.
+        self.caches = [Cache(config=cache_config) for cache_config in self.cache_configs]
+        if self.caches:
+            self.l1_cache = self.caches[0]
+
         # Get signatures of the FE ports and create them
         if self.cache_configs:
             self.fe_memory_bus_signature = self.cache_configs[0].fe_signature
@@ -147,8 +153,8 @@ class CacheWrapper(wiring.Component):
             l1_hit = self.hit_o_0
 
         # create the actual caches
-        for i, cache_config in enumerate(self.cache_configs):
-            m.submodules[f"l{i+1}_cache"] = cache = Cache(config=cache_config)
+        for i, cache in enumerate(self.caches):
+            m.submodules[f"l{i+1}_cache"] = cache
             in_ports.append(cache.fe)
             out_ports.append(cache.be)
             if i == 0:
