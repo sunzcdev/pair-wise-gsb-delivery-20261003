@@ -104,6 +104,14 @@ def drp_access(dut, addr, we=0, di=0, timeout=200):
             return (yield dut.drp._do.status)
     return None
 
+def wait_rx_init_state(dut, name, timeout=2000):
+    state = dut.serdes.rx_init.fsm.encoding[name]
+    for i in range(timeout):
+        if (yield dut.serdes.rx_init.fsm.state) == state:
+            return True
+        yield
+    return False
+
 def run(dut, generator):
     run_simulation(dut, generator,
         clocks            = {"sys": 10, "tx": 10, "rx": 10},
@@ -161,6 +169,45 @@ class TestSerDesGTPDRP(unittest.TestCase):
         self.assertNotIn(results["state"], [rx_init_fsm.encoding[s] for s in [
             "POWER-DOWN", "WAIT-INIT-DELAY", "DRP_READ_ISSUE", "DRP_READ_WAIT", "DRP_MOD_ISSUE",
             "DRP_MOD_WAIT", "WAIT_PMARST_FALL", "DRP_RESTORE_ISSUE", "DRP_RESTORE_WAIT"]])
+
+    def test_user_drp_update_then_rx_reinit(self):
+        # First RX init done (FSM past its DRP sequence), the user writes another legal 0x011 value
+        # through the user DRP port and the RX is re-initialized: the second init restores the new
+        # value, not the one captured by the first init.
+        dut     = GTPSimTop()
+        new_val = 0x0e5a # Another legal 0x011 value (RX_DATA_WIDTH bit 11 kept).
+        results = {"reg_011": []}
+        def generator():
+            for i in range(8):
+                yield
+            yield dut.qpll_lock.eq(1)
+            results["init1"] = yield from wait_rx_init_state(dut, "WAIT-GTP-RESET")
+            # User update of 0x011 through the user DRP port, then RX re-initialization.
+            yield from drp_access(dut, 0x011, we=1, di=new_val)
+            yield dut.serdes._rx_enable.fields.enable.eq(0)
+            for i in range(4):
+                yield
+            yield dut.serdes._rx_enable.fields.enable.eq(1)
+            results["init2"] = yield from wait_rx_init_state(dut, "WAIT-GTP-RESET")
+            for i in range(8):
+                yield
+            results["reg"]       = yield dut.channel.regs[0x011]
+            results["violation"] = yield dut.channel.violation
+            results["end"]       = True
+        def monitor():
+            while "end" not in results:
+                value = yield dut.channel.regs[0x011]
+                if value not in results["reg_011"][-1:]:
+                    results["reg_011"].append(value)
+                yield
+        run(dut, [generator(), monitor()])
+        self.assertTrue(results["init1"], "first RX init DRP sequence not completed")
+        self.assertTrue(results["init2"], "second RX init DRP sequence not completed")
+        self.assertFalse(results["violation"])
+        self.assertEqual(results["reg"], new_val)
+        self.assertEqual(results["reg_011"], [
+            DRP_REGS[0x011], DRP_REGS[0x011] & 0xf7ff, DRP_REGS[0x011],
+            new_val, new_val & 0xf7ff, new_val])
 
 if __name__ == "__main__":
     unittest.main()

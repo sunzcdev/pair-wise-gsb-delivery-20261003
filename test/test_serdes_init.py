@@ -57,6 +57,7 @@ class TransceiverModel:
         self.reset_done_delay = reset_done_delay
         self.events           = []
         self.drp_writes       = []
+        self.drp_reg          = 0xffff
 
     def sig(self, name):
         # Generic inits use Xx-prefixed names, GTP inits tx/rx-prefixed names.
@@ -75,7 +76,6 @@ class TransceiverModel:
         align       = None # Cycles since alignment request.
         dlysreset_d = 0
         drp_pending = 0
-        drp_reg     = 0xffff
         pmaresetdone_count = 0
         while True:
             # PLL.
@@ -130,9 +130,9 @@ class TransceiverModel:
                 if (yield init.drp.en):
                     drp_pending = 1
                     if (yield init.drp.we):
-                        drp_reg = (yield init.drp.di)
-                        self.drp_writes.append(drp_reg)
-                    yield init.drp.do.eq(drp_reg)
+                        self.drp_reg = (yield init.drp.di)
+                        self.drp_writes.append(self.drp_reg)
+                    yield init.drp.do.eq(self.drp_reg)
             yield
 
 # Helpers ------------------------------------------------------------------------------------------
@@ -233,6 +233,29 @@ class TestSerDesInit(unittest.TestCase):
         self.assertIsNotNone(results["done"])
         self.assertEqual(model.drp_writes[0], 0xffff & 0xf7ff)
         self.assertEqual(model.drp_writes[-1], 0xffff)
+
+    def test_gtp_rx_drp_reinit_after_change(self):
+        # GTP RX init re-run after DRP 0x011 was changed between the two initializations (ex: a user
+        # DRP access once the first init completed): the second init restores the new value, not the
+        # one captured by the first init.
+        cls, kind, watchdog = INITS["gtp_rx"]
+        init    = cls(SYS_CLK_FREQ, buffer_enable=True)
+        model   = TransceiverModel(init, kind)
+        results = {}
+        def generator():
+            results["done"] = yield from wait_done(init, 4000)
+            model.drp_reg   = 0x1f00 # New legal value (bit 11 kept), ex: user DRP write.
+            yield init.restart.eq(1)
+            yield
+            yield init.restart.eq(0)
+            yield
+            results["redone"] = yield from wait_done(init, 4000)
+            for _ in range(8):
+                yield
+        run_simulation(init, [generator(), model.generator()])
+        self.assertIsNotNone(results["done"])
+        self.assertIsNotNone(results["redone"])
+        self.assertEqual(model.drp_writes, [0xffff & 0xf7ff, 0xffff, 0x1f00 & 0xf7ff, 0x1f00])
 
 if __name__ == "__main__":
     unittest.main()

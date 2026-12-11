@@ -200,17 +200,26 @@ class GTPRXInit(LiteXModule):
         # # #
 
         # RX PMA reset workaround (UG482): RX_DATA_WIDTH bit (DRP 0x011, bit 11) cleared during the RX
-        # PMA reset, then restored. The original value is only captured once: a restart (or watchdog
-        # reset) of the FSM between the modification and the restoration would otherwise capture and
-        # "restore" the modified value (RX left in 16-bit mode, RXOUTCLK at linerate/16).
+        # PMA reset, then restored. The value read before the modification is kept while the sequence
+        # is in progress: a restart (or watchdog reset) of the FSM between the modification and the
+        # restoration would otherwise re-read the modified value and "restore" it (RX left in 16-bit
+        # mode, RXOUTCLK at linerate/16). The saved value is discarded once the restoration completes:
+        # a value changed between two initializations (ex: through the user DRP port) is re-read and
+        # restored as is by the next init.
         drpvalue       = Signal(16)
         drpvalue_valid = Signal()
         drpcapture     = Signal()
+        drprestored    = Signal()
         drpmask        = Signal()
-        self.sync += If(drpcapture & ~drpvalue_valid,
-            drpvalue.eq(self.drp.do),
-            drpvalue_valid.eq(1),
-        )
+        self.sync += [
+            If(drpcapture & ~drpvalue_valid,
+                drpvalue.eq(self.drp.do),
+                drpvalue_valid.eq(1),
+            ),
+            If(drprestored,
+                drpvalue_valid.eq(0),
+            ),
+        ]
         self.comb += [
             self.drp.clk.eq(ClockSignal()),
             self.drp.addr.eq(0x011),
@@ -258,12 +267,15 @@ class GTPRXInit(LiteXModule):
             gtrxpd.eq(1),
             NextState("WAIT-INIT-DELAY")
         )
-        # Wait 500ns after configuration before releasing GTP reset (to follow AR43482).
+        # Wait 500ns after configuration before releasing GTP reset (to follow AR43482). The delay
+        # runs from the entry of the state: after a restart of the FSM, a DRP access of the previous
+        # sequence may still be in flight and its (late) response must not complete an access of the
+        # new sequence.
         init_delay = WaitTimer(500e-9*sys_clk_freq)
         self.submodules += init_delay
-        self.comb += init_delay.wait.eq(1)
         fsm.act("WAIT-INIT-DELAY",
             gtrxreset.eq(1),
+            init_delay.wait.eq(1),
             If(plllock & init_delay.done,
                 self.drp_req.eq(1),
                 If(self.drp_grant,
@@ -280,7 +292,7 @@ class GTPRXInit(LiteXModule):
         fsm.act("DRP_READ_WAIT",
             self.drp_req.eq(1),
             gtrxreset.eq(1),
-            If(self.drp.rdy,
+            If(self.drp.rdy & self.drp_grant,
                 drpcapture.eq(1),
                 NextState("DRP_MOD_ISSUE")
             )
@@ -296,7 +308,7 @@ class GTPRXInit(LiteXModule):
         fsm.act("DRP_MOD_WAIT",
             self.drp_req.eq(1),
             gtrxreset.eq(1),
-            If(self.drp.rdy,
+            If(self.drp.rdy & self.drp_grant,
                 NextState("WAIT_PMARST_FALL")
             )
         )
@@ -317,7 +329,8 @@ class GTPRXInit(LiteXModule):
         fsm.act("DRP_RESTORE_WAIT",
             self.drp_req.eq(1),
             rxuserrdy.eq(1),
-            If(self.drp.rdy,
+            If(self.drp.rdy & self.drp_grant,
+                drprestored.eq(1),
                 NextState("WAIT-GTP-RESET")
             )
         )

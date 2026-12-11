@@ -123,14 +123,16 @@ The GTP RX init FSM differs from the common shape ([Init sequences](#sd-init)). 
 workaround of UG482 around the RX PMA reset: it clears bit 11 of DRP address `0x011` while the PMA
 reset runs, then writes the original value back after the falling edge of `RXPMARESETDONE`.
 
-The FSM reads the original value once, on its first pass, and restores that value on every later
-pass. A restart between the change and the restore would otherwise read the changed value and
-"restore" it, leaving the receiver in the wrong width.
+The FSM keeps the value read before the change while its sequence is in progress and restores it if
+the sequence is restarted before the restore (a restart between the change and the restore would
+otherwise read the changed value and "restore" it, leaving the receiver in the wrong width). Once the
+restore has completed, the saved value is discarded: a value changed between two initializations (for
+example through the user DRP port) is read again and restored as is by the next init.
 
 That failure was seen on the Acorn at
 5 Gbps, with a wrong RX clock after some RX restarts ([Results recorded on
-hardware](#perf-recorded)). The tests `test_gtp_rx_drp_sequence` and
-`test_gtp_rx_drp_restart_before_restore` model it.
+hardware](#perf-recorded)). The tests `test_gtp_rx_drp_sequence`,
+`test_gtp_rx_drp_restart_before_restore` and `test_gtp_rx_drp_reinit_after_change` model it.
 
 The channel DRP mux of the GTP (`GTPDRPMux`) shares its input 0, the default select, between the
 RX init FSM and the user `drp`. The FSM requests the DRP before its sequence and gets it between two
