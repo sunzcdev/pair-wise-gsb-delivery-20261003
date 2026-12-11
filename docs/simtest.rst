@@ -30,6 +30,9 @@ Simulation Trace
     :special-members: __init__
     :exclude-members: add_fast_step, add_step
 
+.. autoclass:: pyrtl.simulation.CycleSample
+    :members:
+
 .. autofunction:: pyrtl.enum_name
 
 Wave Renderer

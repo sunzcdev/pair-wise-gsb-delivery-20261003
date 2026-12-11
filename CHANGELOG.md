@@ -5,6 +5,25 @@ Notable PyRTL changes are documented in this file. Only published PyPI releases 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- [`SimulationTrace`](https://pyrtl.readthedocs.io/en/latest/simtest.html#pyrtl.SimulationTrace) now documents and exposes a sampling contract that binds each logical input cycle to its rising clock edge and effective output sample:
+  - `cycle_time` and `clock_edge_time` place every cycle on a platform-independent timeline, `cycle_to_time`, `time_to_cycle`, `cycle_edge_time`, and `end_time` convert between timeline positions and logical sampling indices, and
+  - `sample` and `samples` return a `CycleSample` that groups a cycle's inputs, outputs, values, and timestamps, while `value_at` returns a signal's pre-edge or post-edge value for a given cycle.
+- Added `SimulationTrace.initial_value` and `SimulationTrace.initial_value_origin` to distinguish an explicitly specified time-zero value from a plain reset value.
+
+### Changed
+
+- [`SimulationTrace.print_vcd`](https://pyrtl.readthedocs.io/en/latest/simtest.html#pyrtl.SimulationTrace.print_vcd) and [`output_verilog_testbench`](https://pyrtl.readthedocs.io/en/latest/export.html#pyrtl.output_verilog_testbench) now share one timeline: each logical cycle `c` is placed at time `c * 10`, its rising edge at `c * 10 + 5`, and both emit an exact end position of `len(trace) * 10`, including for empty, single-cycle, and long stable traces. `output_verilog_testbench`'s `cmd` now runs at the start of each cycle, before the rising clock edge, so its readings match `SimulationTrace.trace[name][cycle]`.
+- [`SimulationTrace`](https://pyrtl.readthedocs.io/en/latest/simtest.html#pyrtl.SimulationTrace) stores each recorded signal as a run-length encoding, so a long window without changes no longer stores one duplicate value per cycle per signal. `trace[name]` remains usable as a sequence of `int`, supporting indexing, iteration, `len`, and comparison with `list`.
+- An empty [`SimulationTrace`](https://pyrtl.readthedocs.io/en/latest/simtest.html#pyrtl.SimulationTrace) now has `len() == 0` instead of raising, and its length is the longest recorded signal, so a partial recording's observed range can still be compared.
+
+### Fixed
+
+- Fixed [`output_verilog_testbench`](https://pyrtl.readthedocs.io/en/latest/export.html#pyrtl.output_verilog_testbench) ignoring an explicitly specified initial register value of zero, and incorrectly falling back to the `Register`'s `reset_value`.
+
 ## [1.0.3] - 2026-08-04
 
 ### Added

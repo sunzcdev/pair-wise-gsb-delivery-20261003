@@ -813,6 +813,7 @@ class _VerilogSanitizer(_NameSanitizer):
 class _VerilogOutput:
     def __init__(self, block: Block, add_reset: bool | str, module_name="toplevel"):
         block = working_block(block)
+        self.block = block
         self.gate_graph = GateGraph(block)
         self.add_reset = add_reset
         self.module_name = module_name
@@ -892,6 +893,18 @@ class _VerilogOutput:
     def _verilog_name(self, name: str) -> str:
         """Return the sanitized Verilog identifier name for ``name``."""
         return self.internal_names[name]
+
+    def _register_reset_value(self, reg_gate: Gate) -> int | None:
+        """Return ``reg_gate``'s declared reset value, or ``None`` if it has none.
+
+        An explicit reset value of zero is a real reset value, and must not be
+        confused with "no reset value". ``Gate`` does not preserve this distinction,
+        so consult the original :class:`.Register` in the ``Block``.
+        """
+        register = self.block.get_wirevector_by_name(reg_gate.name)
+        if isinstance(register, Register):
+            return register.reset_value
+        return reg_gate.reset_value
 
     def _name_sorted(self, gates: set[Gate]) -> list[Gate]:
         def name_mapper(gate: Gate) -> str:
@@ -1435,14 +1448,16 @@ class _VerilogOutput:
         if self.registers:
             print("\n        // Initialize Registers", file=dest_file)
         for reg_gate in self.registers:
-            # Try using register_value_map first.
-            initial_value = register_value_map.get(reg_gate.name)
-            # If that didn't work, use the Register's reset_value.
-            if not initial_value:
-                initial_value = reg_gate.reset_value
-            # If there is no reset_value, use the default_value().
-            if not initial_value:
-                initial_value = default_value()
+            # An explicitly specified initial value takes precedence, including an
+            # explicit zero. Check membership instead of truthiness, so an explicit
+            # ``register_value_map`` entry of 0 is not silently replaced by the
+            # Register's reset_value.
+            if reg_gate.name in register_value_map:
+                initial_value = register_value_map[reg_gate.name]
+            else:
+                initial_value = self._register_reset_value(reg_gate)
+                if initial_value is None:
+                    initial_value = default_value()
             print(
                 f"        block.{self._verilog_name(reg_gate.name)} = "
                 f"{reg_gate.bitwidth}'d{initial_value};",
@@ -1477,9 +1492,14 @@ class _VerilogOutput:
                     file=dest_file,
                 )
 
-        # Set Input values for each cycle.
+        # Set Input values for each cycle. Cycle ``c`` begins at time
+        # ``c * cycle_time``, and its rising clock edge follows at
+        # ``c * cycle_time + clock_edge_time`` (the clock toggles every
+        # ``clock_edge_time``, so the first rising edge is at ``clock_edge_time``).
+        # This is the same timeline used by ``SimulationTrace.print_vcd``, so the
+        # generated replay and any VCD file reference the same logical sampling index.
         if simulation_trace:
-            tracelen = max(len(t) for t in simulation_trace.trace.values())
+            tracelen = simulation_trace.end_time // simulation_trace.cycle_time
             for i in range(tracelen):
                 for input_gate in self.inputs:
                     input_value = simulation_trace.trace[input_gate.name][i]
@@ -1488,11 +1508,14 @@ class _VerilogOutput:
                         f"{input_gate.bitwidth}'d{input_value};",
                         file=dest_file,
                     )
-                print("\n        #10", file=dest_file)
+                # ``cmd`` runs here, at the start of cycle ``i`` and *before* the
+                # rising clock edge. It therefore observes cycle ``i``'s pre-edge
+                # sample, which is exactly ``simulation_trace.trace[name][i]``.
                 if cmd:
                     print(f"        {cmd}", file=dest_file)
+                print(f"\n        #{simulation_trace.cycle_time}", file=dest_file)
 
-        # Footer.
+        # Footer. This is the trace's exact end time, ``len(trace) * cycle_time``.
         print("        $finish;", file=dest_file)
         print("    end", file=dest_file)
         print("endmodule", file=dest_file)
@@ -1659,9 +1682,9 @@ def output_verilog_testbench(
                 clk = 1'd0;
                 a = 3'd1;
                 b = 3'd2;
+                $display("sum: %d", sum);
         <BLANKLINE>
                 #10
-                $display("sum: %d", sum);
                 $finish;
             end
         endmodule
@@ -1699,13 +1722,17 @@ def output_verilog_testbench(
         output of the testbench execution to a ``.vcd`` file, via ``$dumpfile``, and
         ``vcd`` is the name of the file to write. If ``None``, then no ``dumpfile`` will
         be used.
-    :param cmd: ``cmd`` will be copied verbatim into the testbench just before the end
-        of each cycle. This is useful for printing specific values during testbench
+    :param cmd: ``cmd`` will be copied verbatim into the testbench at the start of each
+        cycle, *before* that cycle's rising clock edge. It therefore observes the
+        cycle's pre-edge sample, which matches ``simulation_trace.trace[name][cycle]``
+        in Python. This is useful for printing specific values during testbench
         evaluation. For example::
 
             cmd='$display("time: %t out: %d", $time, out);'
 
-        will print the current simulation time and the value of ``out`` every cycle.
+        will print the current simulation time and the value of ``out`` every cycle,
+        using the same logical cycle index and timeline as
+        :class:`.SimulationTrace`.
 
     :param add_reset: If reset logic should be added. Allowable options are: ``False``
         (meaning no reset logic is added), ``True`` (default, for adding synchronous

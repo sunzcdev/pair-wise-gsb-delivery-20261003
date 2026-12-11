@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import numbers
 import os
 import re
 import sys
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import repeat
 from typing import TYPE_CHECKING, ClassVar, TextIO
 
 from pyrtl.core import Block, PostSynthBlock, _PythonSanitizer, working_block
@@ -1590,17 +1592,165 @@ def _trace_sort_key(w):
     return [tryint(c) for c in re.split("([0-9]+)", w)]
 
 
+@dataclass(frozen=True)
+class CycleSample:
+    """One logical cycle's consistent snapshot, bound to the waveform timeline.
+
+    A ``CycleSample`` ties together:
+
+    - the logical cycle number (:attr:`cycle`),
+    - the cycle's start time (:attr:`start_time`) and rising clock edge time
+      (:attr:`edge_time`) on the platform-independent timeline,
+    - every recorded signal's value at that cycle (:attr:`values`),
+    - the cycle's :class:`Inputs<Input>` (:attr:`inputs`) and :class:`Outputs<Output>`
+      (:attr:`outputs`), extracted from :attr:`values`.
+
+    All values are the **pre-edge** sample, recorded before the rising edge at
+    :attr:`edge_time`. Use :meth:`SimulationTrace.value_at` with ``edge="after"`` to
+    query the post-edge sample.
+    """
+
+    cycle: int
+    """Logical cycle number, indexed from zero."""
+
+    cycle_time: int
+    """Number of waveform time units in each logical cycle."""
+
+    edge_offset: int
+    """Offset of the rising clock edge from the cycle's start time."""
+
+    values: dict[str, int]
+    """Mapping from every recorded signal's name to its pre-edge value."""
+
+    inputs: dict[str, int]
+    """Mapping from each recorded :class:`Input`'s name to its value."""
+
+    outputs: dict[str, int]
+    """Mapping from each recorded :class:`Output`'s name to its value."""
+
+    @property
+    def start_time(self) -> int:
+        """Time at which this cycle (and its pre-edge sample) begins."""
+        return self.cycle * self.cycle_time
+
+    @property
+    def edge_time(self) -> int:
+        """Time of this cycle's rising clock edge.
+
+        The edge latches the next :class:`Register` values, whose post-edge sample is
+        the next cycle's pre-edge sample.
+        """
+        return self.start_time + self.edge_offset
+
+    @property
+    def end_time(self) -> int:
+        """Time at which this cycle ends, and the next cycle begins."""
+        return self.start_time + self.cycle_time
+
+    def value(self, signal: WireVector | str) -> int:
+        """Return ``signal``'s pre-edge value in this cycle."""
+        name = signal.name if isinstance(signal, WireVector) else signal
+        return self.values[name]
+
+
+class _SignalTrace(Sequence):
+    """A signal's per-cycle samples, stored as a run-length encoding.
+
+    Values are stored as ``(value, run_length)`` runs, so a long window in which the
+    signal does not change costs a single run instead of one entry per cycle. Storage
+    therefore scales with the selected signals and their *actual* changes, rather than
+    with ``cycles * signals``.
+
+    The class is a :class:`~collections.abc.Sequence` of :class:`int`, so it supports
+    indexing, slicing, iteration, :func:`len`, ``==`` against lists (and other
+    sequences), and negative indices. It also supports :meth:`append`, matching the
+    plain ``list`` interface that :attr:`SimulationTrace.trace` has always exposed.
+    """
+
+    __slots__ = ("_runs", "_ends", "_length")
+
+    def __init__(self, values: Iterable[int] = ()):
+        self._runs = []  # list of (value, run_length)
+        self._ends = []  # _ends[i] is the exclusive end cycle of run i
+        self._length = 0
+        for value in values:
+            self.append(value)
+
+    def append(self, value: int) -> None:
+        """Append one sample, extending the current run when the value is unchanged."""
+        value = int(value)
+        if self._runs and self._runs[-1][0] == value:
+            run_value, run_length = self._runs[-1]
+            self._runs[-1] = (run_value, run_length + 1)
+        else:
+            self._runs.append((value, 1))
+            self._ends.append(0)
+        self._length += 1
+        self._ends[-1] = self._length
+
+    def extend(self, values: Iterable[int]) -> None:
+        """Append each sample in ``values``."""
+        for value in values:
+            self.append(value)
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __bool__(self) -> bool:
+        return self._length > 0
+
+    def __iter__(self):
+        for value, run_length in self._runs:
+            yield from repeat(value, run_length)
+
+    def __reversed__(self):
+        for value, run_length in reversed(self._runs):
+            yield from repeat(value, run_length)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            msg = "signal trace index out of range"
+            raise IndexError(msg)
+        # Locate the run containing ``index``.
+        run = bisect.bisect_right(self._ends, index)
+        return self._runs[run][0]
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, _SignalTrace):
+            return list(self) == list(other)
+        if isinstance(other, Sequence):
+            return list(self) == list(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
+    @property
+    def num_changes(self) -> int:
+        """Number of stored runs, which equals one plus the number of value changes."""
+        return len(self._runs)
+
+
 class TraceStorage(Mapping):
     __slots__ = ("__data",)
 
     def __init__(self, wvs):
-        self.__data = {wv.name: [] for wv in wvs}
+        self.__data = {wv.name: _SignalTrace() for wv in wvs}
 
     def __len__(self):
         return len(self.__data)
 
     def __iter__(self):
         return iter(self.__data)
+
+    def __contains__(self, key):
+        if isinstance(key, WireVector):
+            key = key.name
+        return key in self.__data
 
     def __getitem__(self, key):
         if isinstance(key, WireVector):
@@ -1627,13 +1777,62 @@ class SimulationTrace:
     :attr:`Simulation.tracer`, which is an instance of ``SimulationTrace``.
 
     Users can visualize this simulation data with methods like :meth:`render_trace`.
+
+    **Trace sampling contract**
+
+    A ``SimulationTrace`` records one *sample* per logical cycle. Cycle ``c`` is
+    indexed from zero, and its sample consists of the cycle's :class:`Inputs
+    <Input>`, the :class:`Registers'<Register>` values *before* the clock edge that
+    ends the cycle, and the combinational values computed from them. The rising clock
+    edge that latches the next :class:`Register` values occurs *after* the sample is
+    taken.
+
+    So ``trace[name][c]`` is the **pre-edge** sample of cycle ``c``. To query the
+    **post-edge** value, use :meth:`value_at` with ``edge="after"``, which returns the
+    sample recorded after that edge (the next cycle's sample).
+
+    Every trace-rendering and trace-exporting method uses the same mapping from
+    logical cycle numbers to a platform-independent timeline:
+
+    - Cycle ``c`` starts at time ``c * cycle_time`` (see :attr:`cycle_time`).
+    - Its rising clock edge is at time ``c * cycle_time + clock_edge_time`` (see
+      :attr:`clock_edge_time`).
+    - The trace ends at time ``len(trace) * cycle_time``, which is also the exact end
+      position emitted by :meth:`print_vcd` and by
+      :func:`~.output_verilog_testbench`'s ``$finish``.
+
+    :meth:`cycle_to_time` and :meth:`time_to_cycle` convert between the two, so a
+    timestamp read from any platform's waveform can be mapped back to the logical
+    sampling index.
     """
 
-    trace: dict[str, list[int]]
-    """
-    A :class:`dict` mapping from a :class:`WireVector`'s name to a :class:`list` of its
-    values in each cycle.
+    cycle_time: ClassVar[int] = 10
+    """Number of waveform time units in each logical cycle.
 
+    :meth:`print_vcd` and :func:`~.output_verilog_testbench` both place cycle ``c`` at
+    time ``c * cycle_time``, so the generated replay's timeline always corresponds to
+    the same logical sampling index. Waveform files declare ``$timescale 1ns``, so one
+    logical cycle is 10ns.
+    """
+
+    clock_edge_time: ClassVar[int] = 5
+    """Offset, within each cycle, of the rising clock edge.
+
+    Cycle ``c``'s pre-edge sample is valid at ``c * cycle_time``, and the rising edge
+    that latches new :class:`Register` values immediately follows it, at
+    ``c * cycle_time + clock_edge_time``.
+    """
+
+    trace: dict[str, Sequence[int]]
+    """
+    A :class:`dict` mapping from a :class:`WireVector`'s name to its per-cycle values.
+
+    Each value is a read-only :class:`~collections.abc.Sequence` of :class:`int`,
+    supporting indexing (including negative indexes and slices), iteration,
+    :func:`len`, and comparison against a :class:`list`. Values are stored as a
+    run-length encoding, so a long window without changes costs a single run per
+    recorded signal, rather than one entry per cycle per signal. Storage therefore
+    scales with the selected signals and their actual changes.
 
     .. doctest only::
 
@@ -1697,14 +1896,359 @@ class SimulationTrace:
         self.memory_value_map = {}
 
     def __len__(self):
-        """Return the current length of the trace in cycles."""
+        """Return the current length of the trace in cycles.
+
+        An empty trace has length zero. When only some signals are recorded, the
+        length is the longest observed signal, so the already observed range can still
+        be compared across traces.
+        """
         if len(self.trace) == 0:
-            msg = "error, length of trace undefined if no signals tracked"
+            return 0
+        return max(len(value_list) for value_list in self.trace.values())
+
+    @property
+    def end_time(self) -> int:
+        """Return the trace's exact end position on the waveform timeline.
+
+        Equals ``len(self) * cycle_time``. This is the timestamp emitted after the last
+        cycle by :meth:`print_vcd`, and the time at which
+        :func:`~.output_verilog_testbench`'s replay calls ``$finish``. An empty trace
+        ends at time zero.
+        """
+        return len(self) * self.cycle_time
+
+    def cycle_to_time(self, cycle: int) -> int:
+        """Return the time at which logical ``cycle`` is sampled.
+
+        ``cycle`` may range from ``0`` to ``len(self)``; the final value
+        ``len(self)`` maps to the trace's :attr:`end_time`.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation()
+            >>> sim.step_multiple(nsteps=4)
+
+            >>> sim.tracer.cycle_to_time(2)
+            20
+            >>> sim.tracer.end_time
+            40
+            >>> sim.tracer.time_to_cycle(20)
+            2
+
+        :param cycle: Logical cycle number.
+        """
+        if not isinstance(cycle, numbers.Integral) or not 0 <= cycle <= len(self):
+            msg = f"cycle {cycle!r} is outside the recorded range [0, {len(self)}]"
             raise PyrtlError(msg)
-        # return the length of the list of some element in the dictionary (all should be
-        # the same)
-        _wire, value_list = next(x for x in self.trace.items())
-        return len(value_list)
+        return int(cycle) * self.cycle_time
+
+    def time_to_cycle(self, time: int) -> int:
+        """Return the logical cycle sampled at waveform ``time``.
+
+        The conversion is exact whenever ``time`` is a multiple of
+        :attr:`cycle_time`; otherwise it returns the cycle containing ``time``. This
+        makes timestamps from any platform's waveform comparable with the same logical
+        sampling index.
+
+        :param time: Waveform time, for example from a ``.vcd`` file.
+        """
+        if not isinstance(time, numbers.Integral) or time < 0:
+            msg = f"time {time!r} must be a non-negative integer"
+            raise PyrtlError(msg)
+        return int(time) // self.cycle_time
+
+    def cycle_edge_time(self, cycle: int) -> int:
+        """Return the time of ``cycle``'s rising clock edge on the waveform timeline.
+
+        The edge follows the cycle's pre-edge sample by :attr:`clock_edge_time` time
+        units, so a value sampled *before* the edge is valid at
+        :meth:`cycle_to_time`, and a value latched *after* the edge is valid at this
+        time.
+        """
+        return self.cycle_to_time(cycle) + self.__class__.clock_edge_time
+
+    def _wire_name(self, signal: WireVector | str) -> str:
+        if isinstance(signal, WireVector):
+            warnings.warn(
+                "Access to trace by WireVector instead of name is deprecated.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            signal = signal.name
+        if signal not in self.trace:
+            msg = (
+                f'Cannot find "{signal}" in trace -- if using CompiledSim, you may be '
+                "attempting to access internal states but only inputs/outputs are "
+                "available."
+            )
+            raise PyrtlError(msg)
+        return signal
+
+    def sample(self, cycle: int) -> CycleSample:
+        """Return the :class:`CycleSample` recorded for logical ``cycle``.
+
+        The sample binds the cycle's logical index, its start time, its rising clock
+        edge time, its :class:`Inputs<Input>`, and its combinational and stateful
+        values. All values in the sample are the *pre-edge* values from
+        :attr:`trace`.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation()
+            >>> sim.step_multiple(nsteps=4)
+
+            >>> sample = sim.tracer.sample(2)
+            >>> sample.cycle, sample.start_time, sample.edge_time
+            (2, 20, 25)
+            >>> sample.values["counter"]
+            2
+        """
+        cycle_count = len(self)
+        if not isinstance(cycle, numbers.Integral) or not 0 <= cycle < cycle_count:
+            msg = (
+                f"cycle {cycle!r} is outside the recorded range "
+                f"[0, {cycle_count - 1}]"
+            )
+            raise PyrtlError(msg)
+        cycle = int(cycle)
+        name_values = {
+            wire_name: values[cycle]
+            for wire_name, values in self.trace.items()
+            if cycle < len(values)
+        }
+        inputs = {}
+        outputs = {}
+        for wire_name, value in name_values.items():
+            wire = self._wires.get(wire_name)
+            if isinstance(wire, Input):
+                inputs[wire_name] = value
+            elif isinstance(wire, Output):
+                outputs[wire_name] = value
+        return CycleSample(
+            cycle=cycle,
+            cycle_time=self.cycle_time,
+            edge_offset=self.__class__.clock_edge_time,
+            values=name_values,
+            inputs=inputs,
+            outputs=outputs,
+        )
+
+    def samples(self):
+        """Iterate over every recorded :class:`CycleSample`, in cycle order."""
+        for cycle in range(len(self)):
+            yield self.sample(cycle)
+
+    def value_at(
+        self, signal: WireVector | str, cycle: int, edge: str = "before"
+    ) -> int:
+        """Return ``signal``'s value associated with logical ``cycle`` and ``edge``.
+
+        ``edge`` selects the sampling point relative to the rising clock edge that
+        ends ``cycle``:
+
+        - ``"before"`` (default): the pre-edge sample, recorded at
+          ``cycle * cycle_time``. This is ``trace[signal][cycle]``.
+        - ``"after"``: the post-edge sample, recorded after the edge has latched the
+          next :class:`Register` values. This is the next cycle's pre-edge sample,
+          ``trace[signal][cycle + 1]``. It is unavailable for the last cycle.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation()
+            >>> sim.step_multiple(nsteps=4)
+
+            >>> sim.tracer.value_at("counter", 1, "before")
+            1
+            >>> sim.tracer.value_at("counter", 1, "after")
+            2
+
+        :param signal: Tracked signal, given by name or (deprecated) ``WireVector``.
+        :param cycle: Logical cycle number.
+        :param edge: Either ``"before"`` or ``"after"``. ``"pre"`` and ``"post"`` are
+            accepted as aliases.
+        """
+        name = self._wire_name(signal)
+        if edge in ("before", "pre"):
+            index = cycle
+        elif edge in ("after", "post"):
+            index = cycle + 1
+        else:
+            msg = f'edge must be "before" or "after", not {edge!r}'
+            raise PyrtlError(msg)
+        values = self.trace[name]
+        if not 0 <= index < len(values):
+            msg = (
+                f'{edge}-edge value for "{name}" is not recorded at cycle {cycle}; '
+                f"the trace covers cycles [0, {len(values) - 1}]"
+            )
+            raise PyrtlError(msg)
+        return values[index]
+
+    def transitions(self, signal: WireVector | str) -> list[tuple[int, int]]:
+        """Return ``signal``'s value changes as ``(cycle, value)`` pairs.
+
+        The first pair is always ``(0, initial_value)``; subsequent pairs mark the
+        cycles where the sampled value changed. Each pair keeps its real position, so
+        two adjacent short pulses remain distinguishable at their own cycle indices.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation()
+            >>> sim.step_multiple(nsteps=4)
+
+            >>> sim.tracer.transitions("counter")
+            [(0, 0), (1, 1), (2, 2), (3, 3)]
+        """
+        name = self._wire_name(signal)
+        values = self.trace[name]
+        changes = []
+        prior = None
+        for cycle, value in enumerate(values):
+            if cycle == 0 or value != prior:
+                changes.append((cycle, value))
+            prior = value
+        return changes
+
+    def initial_value(self, signal: WireVector | str) -> int:
+        """Return ``signal``'s value at time zero.
+
+        For a :class:`Register`, this is the value the register holds before the first
+        clock edge, and it is available even when the trace has not recorded any cycles
+        yet, or when the register is not among the tracked signals. For other signals,
+        it is the pre-edge sample of cycle zero, which requires at least one recorded
+        cycle.
+
+        See :meth:`initial_value_origin` to tell an explicitly specified value apart
+        from a plain reset value.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2, reset_value=2)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation()
+            >>> sim.step_multiple(nsteps=3)
+
+            >>> sim.tracer.initial_value("counter")
+            2
+            >>> sim.tracer.initial_value_origin("counter")
+            'reset'
+        """
+        name = signal.name if isinstance(signal, WireVector) else signal
+        values = self.trace[name] if name in self.trace else None
+        if values:
+            return values[0]
+        wire = self.block.wirevector_by_name.get(name)
+        if isinstance(wire, Register):
+            return self._initial_register_value(wire)
+        if values is not None:
+            msg = (
+                f'no sample is recorded for "{name}" yet, so its value at time zero '
+                "is unknown"
+            )
+            raise PyrtlError(msg)
+        msg = f'"{name}" is not a tracked signal'
+        raise PyrtlError(msg)
+
+    def _initial_register_value(self, register: Register) -> int:
+        if register in self.register_value_map:
+            return self.register_value_map[register]
+        if register.reset_value is not None:
+            return register.reset_value
+        return self.default_value
+
+    def initial_value_origin(self, signal: WireVector | str) -> str:
+        """Describe where ``signal``'s time-zero value came from.
+
+        Returns one of:
+
+        ``"explicit"``
+            A :class:`Register` initialized through the simulation's
+            ``register_value_map``. This is reported even when the explicit value
+            equals the register's reset value, and in particular for an explicit zero.
+
+        ``"reset"``
+            A :class:`Register` initialized from its own
+            :attr:`~Register.reset_value`.
+
+        ``"default"``
+            A :class:`Register` with neither an explicit value nor a reset value, so it
+            was initialized from the simulation's ``default_value``.
+
+        ``"sample"``
+            A combinational signal or :class:`Input`, whose time-zero value is simply
+            the first recorded sample.
+
+        Like :meth:`initial_value`, a :class:`Register`'s origin can be queried even
+        when the register is not among the tracked signals.
+
+        .. doctest only::
+
+            >>> import pyrtl
+            >>> pyrtl.reset_working_block()
+
+        Example::
+
+            >>> counter = pyrtl.Register(name="counter", bitwidth=2, reset_value=3)
+            >>> counter.next <<= counter + 1
+
+            >>> sim = pyrtl.Simulation(register_value_map={counter: 0})
+            >>> sim.step_multiple(nsteps=2)
+
+            >>> sim.tracer.initial_value("counter")
+            0
+            >>> sim.tracer.initial_value_origin("counter")
+            'explicit'
+        """
+        name = signal.name if isinstance(signal, WireVector) else signal
+        wire = self.block.wirevector_by_name.get(name)
+        if not isinstance(wire, Register):
+            # Validate that the signal is tracked before reporting a combinational
+            # sample.
+            self._wire_name(name)
+            return "sample"
+        if wire in self.register_value_map:
+            return "explicit"
+        if wire.reset_value is not None:
+            return "reset"
+        return "default"
 
     def add_step(self, value_map):
         """Add the values in ``value_map`` to the end of the trace."""
@@ -1757,6 +2301,9 @@ class SimulationTrace:
         """
         if len(self.trace) == 0:
             msg = "error, cannot print an empty trace"
+            raise PyrtlError(msg)
+        if len(self) == 0:
+            msg = "error, cannot print a trace with no recorded cycles"
             raise PyrtlError(msg)
         if base not in (2, 8, 10, 16):
             msg = "please choose a valid base (2,8,10,16)"
@@ -1832,6 +2379,13 @@ class SimulationTrace:
         :param file: File to output VCD data to. Defaults to ``stdout``.
         :param include_clock: Boolean specifying if the implicit ``clk`` should be
             included. Defaults to ``False``.
+
+        Each logical cycle ``c`` is dumped at time ``c * cycle_time``, holding the
+        pre-edge sample from :attr:`trace`. The rising edge follows at
+        ``c * cycle_time + clock_edge_time``. The dump ends with an explicit ``#``
+        timestamp equal to :attr:`end_time`, so even an empty trace and a single-cycle
+        trace have an exact end position. Timestamps can be mapped back to logical
+        cycles with :meth:`time_to_cycle`.
         """
         self.internal_names = _VerilogSanitizer("_vcd_tmp_")
         for wire in self.wires_to_track:
@@ -1844,10 +2398,15 @@ class SimulationTrace:
         print("$timescale 1ns $end", file=file)
         print("$scope module logic $end", file=file)
 
-        def print_trace_strs(time):
+        def print_trace_strs(cycle):
             for wn in sorted(self.trace, key=_trace_sort_key):
+                values = self.trace[wn]
+                if cycle >= len(values):
+                    # Some signals may have fewer samples than others when the trace
+                    # only records a subset of an observed range.
+                    continue
                 print(
-                    " ".join([str(bin(self.trace[wn][time]))[1:], _varname(wn)]),
+                    " ".join([str(bin(values[cycle]))[1:], _varname(wn)]),
                     file=file,
                 )
 
@@ -1872,20 +2431,24 @@ class SimulationTrace:
         print("$enddefinitions $end", file=file)
         print("$dumpvars", file=file)
         print_trace_strs(0)
+        if include_clock:
+            # The clock starts low, matching ``output_verilog_testbench``.
+            print("b0 clk", file=file)
         print("$end", file=file)
 
-        # dump values
-        endtime = max([len(self.trace[w]) for w in self.trace])
-        for timestamp in range(endtime):
-            print("".join(["#", str(timestamp * 10)]), file=file)
-            print_trace_strs(timestamp)
+        # dump values, one block per logical cycle
+        for cycle in range(len(self)):
+            print(f"#{cycle * self.cycle_time}", file=file)
+            print_trace_strs(cycle)
             if include_clock:
-                print("b1 clk", file=file)
-                print(file=file)
-                print("".join(["#", str(timestamp * 10 + 5)]), file=file)
+                # The cycle's pre-edge sample is valid while clk is low.
                 print("b0 clk", file=file)
+                print(file=file)
+                print(f"#{cycle * self.cycle_time + self.clock_edge_time}", file=file)
+                print("b1 clk", file=file)
             print(file=file)
-        print("".join(["#", str(endtime * 10)]), file=file)
+        # Emit the trace's exact end position.
+        print(f"#{self.end_time}", file=file)
 
     def render_trace(
         self,

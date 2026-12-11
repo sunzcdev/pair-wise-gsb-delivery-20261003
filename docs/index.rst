@@ -129,6 +129,17 @@ example they can be extracted as a test bench with
 :func:`.output_verilog_testbench`, or exported to a VCD file with
 :meth:`~.SimulationTrace.print_vcd`.
 
+A :class:`.SimulationTrace` also defines a sampling contract, so a Python
+simulation and a replayed Verilog testbench can be compared sample by sample.
+Each logical cycle ``c`` is sampled *before* its rising clock edge.
+:meth:`.SimulationTrace.sample` binds a cycle's :class:`Inputs<.Input>`,
+:class:`Outputs<.Output>`, and other values to their cycle number and timestamp,
+:meth:`.SimulationTrace.value_at` returns a signal's value before or after the
+edge, and :meth:`.SimulationTrace.cycle_to_time` maps a logical cycle to the
+same timeline used by :meth:`~.SimulationTrace.print_vcd` and
+:func:`.output_verilog_testbench`. :meth:`.SimulationTrace.initial_value_origin`
+distinguishes an explicitly specified time-zero value from a plain reset value.
+
 Optimization
 ------------
 
