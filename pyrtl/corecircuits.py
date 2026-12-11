@@ -411,6 +411,75 @@ def signed_mult(a: WireVectorLike, b: WireVectorLike) -> WireVector:
     return (a * b).truncate(result_bitwidth)
 
 
+def truncated_mult(
+    a: WireVectorLike, b: WireVectorLike, result_bitwidth: int
+) -> tuple[WireVector, WireVector]:
+    """Return the low bits and an overflow flag for unsigned multiplication.
+
+    ``truncated_mult`` multiplies ``a`` and ``b`` as unsigned integers and returns
+    only the low ``result_bitwidth`` bits of the product, together with a 1-bit
+    overflow flag that is ``1`` exactly when the full product does not fit in
+    ``result_bitwidth`` bits (that is, when any bit of the full product at or above
+    ``result_bitwidth`` would be ``1``).
+
+    Unlike slicing the result of the ``*`` operator, only the logic needed for the
+    retained low bits and the overflow flag is generated. Partial products and
+    carries that would only affect the discarded high bits are reduced with an OR
+    tree rather than full adder logic, so the generated circuit is smaller than a
+    full multiplier followed by a slice. The generated logic is purely
+    combinational, so the outputs always reflect the current inputs and never
+    depend on inputs from a previous cycle.
+
+    .. doctest only::
+
+        >>> import pyrtl
+        >>> pyrtl.reset_working_block()
+
+    Example::
+
+        >>> a = pyrtl.Input(name="a", bitwidth=13)
+        >>> b = pyrtl.Input(name="b", bitwidth=9)
+        >>> product = pyrtl.Output(name="product", bitwidth=5)
+        >>> overflow = pyrtl.Output(name="overflow", bitwidth=1)
+
+        >>> truncated_product, overflow_flag = pyrtl.truncated_mult(a, b, 5)
+        >>> product <<= truncated_product
+        >>> overflow <<= overflow_flag
+
+        >>> sim = pyrtl.Simulation()
+        >>> sim.step(provided_inputs={"a": 3, "b": 7})
+        >>> sim.inspect("product"), sim.inspect("overflow")
+        (21, 0)
+
+        8191 * 511 = 4185601, whose low 5 bits are 1, with higher bits set:
+
+        >>> sim.step(provided_inputs={"a": 8191, "b": 511})
+        >>> sim.inspect("product"), sim.inspect("overflow")
+        (1, 1)
+
+    :param a: A :class:`WireVector`, or any type that can be coerced to
+              :class:`WireVector` by :func:`as_wires`. Treated as unsigned.
+    :param b: A :class:`WireVector`, or any type that can be coerced to
+              :class:`WireVector` by :func:`as_wires`. Treated as unsigned.
+    :param result_bitwidth: Number of low product bits to keep. Must be a positive
+              integer. Values greater than or equal to
+              ``a.bitwidth + b.bitwidth`` keep the entire product, and the overflow
+              flag is constant ``0``.
+
+    :return: A tuple ``(truncated_product, overflow)``, where ``truncated_product``
+             is a :class:`WireVector` with :attr:`~WireVector.bitwidth`
+             ``result_bitwidth`` holding the low bits of the unsigned product, and
+             ``overflow`` is a 1-bit :class:`WireVector` that is ``1`` when the full
+             product requires more than ``result_bitwidth`` bits.
+    """
+    if not isinstance(result_bitwidth, int) or result_bitwidth < 1:
+        msg = "result_bitwidth must be a positive integer"
+        raise PyrtlError(msg)
+    a = as_wires(a)
+    b = as_wires(b)
+    return _basic_truncated_mult(a, b, result_bitwidth)
+
+
 def signed_lt(a: WireVectorLike, b: WireVectorLike) -> WireVector:
     """Return a 1-bit :class:`WireVector` for the result of a signed ``<`` comparison.
 
@@ -1337,6 +1406,87 @@ def _basic_mult(A, B):
     add_wires = tuple(itertools.zip_longest(*bits, fillvalue=Const(0)))
     adder_result = concat_list(add_wires[0]) + concat_list(add_wires[1])
     return adder_result[:result_bitwidth]
+
+
+def _basic_truncated_mult(A, B, result_bitwidth):
+    """A truncated Wallace multiplier that only generates the low
+    ``result_bitwidth`` bits of the unsigned product ``A * B``, plus a 1-bit
+    overflow flag that is ``1`` exactly when the full product does not fit in
+    ``result_bitwidth`` bits.
+
+    Returns a tuple of two WireVectors, ``(truncated_product, overflow)``, with
+    bitwidths ``result_bitwidth`` and ``1`` respectively.
+
+    The full product's value is ``truncated_product + 2**result_bitwidth * N``,
+    where ``N`` is a non-negative integer combination of the partial products in
+    the discarded high columns and the carries that would propagate into them.
+    ``N`` is zero exactly when all of those bits are zero, so instead of summing
+    them with adders they are simply ORed together to form ``overflow``.
+    """
+    k = result_bitwidth
+    if k >= len(A) + len(B):
+        # The full product always fits, so there is nothing to truncate.
+        return _basic_mult(A, B).zero_extended(k), Const(0)
+
+    if len(B) == 1:
+        A, B = B, A  # so that we can reuse the code below :)
+    if len(A) == 1:
+        # The product is the bitwise AND of A's single bit with each bit of B.
+        # k <= len(B) here because k < len(A) + len(B) == len(B) + 1.
+        a_bit = A[0]
+        low_bits = concat_list([a_bit & b_bit for b_bit in B[:k]])
+        discarded_bits = [a_bit & B[j] for j in range(k, len(B))]
+        overflow = (
+            or_all_bits(concat_list(discarded_bits)) if discarded_bits else Const(0)
+        )
+        return low_bits, overflow
+
+    # Wallace-tree reduction, truncated to the low ``k`` columns. Carries that
+    # would advance past column ``k - 1`` only affect discarded high columns, so
+    # they are folded into the overflow flag instead of being propagated.
+    columns = [[] for _ in range(k)]
+    overflow_bits = []
+    for i, a_bit in enumerate(A):
+        for j, b_bit in enumerate(B):
+            partial = a_bit & b_bit
+            if i + j < k:
+                columns[i + j].append(partial)
+            else:
+                overflow_bits.append(partial)
+
+    while not all(len(column) <= 2 for column in columns):
+        deferred = [[] for _ in range(k)]
+        for i, column in enumerate(columns):
+            while len(column) >= 3:  # build a new full adder
+                a, b, cin = (column.pop(0) for _ in range(3))
+                deferred[i].append(a ^ b ^ cin)
+                carry = a & b | a & cin | b & cin
+                if i + 1 < k:
+                    deferred[i + 1].append(carry)
+                else:
+                    overflow_bits.append(carry)
+            if len(column) == 2:  # build a new half adder
+                a, b = column
+                deferred[i].append(a ^ b)
+                carry = a & b
+                if i + 1 < k:
+                    deferred[i + 1].append(carry)
+                else:
+                    overflow_bits.append(carry)
+            else:
+                deferred[i].extend(column)
+        columns = deferred
+
+    # Final ripple-carry adder over the retained columns. Its carry out of the
+    # top retained column also only affects discarded high columns.
+    row0 = concat_list([column[0] if len(column) > 0 else Const(0)
+                        for column in columns])
+    row1 = concat_list([column[1] if len(column) > 1 else Const(0)
+                        for column in columns])
+    low_bits, carry_out = _add_helper(row0, row1, 0)
+    overflow_bits.append(carry_out)
+    overflow = or_all_bits(concat_list(overflow_bits))
+    return low_bits, overflow
 
 
 def _one_bit_add(a, b, carry_in):

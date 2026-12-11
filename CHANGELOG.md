@@ -5,6 +5,12 @@ Notable PyRTL changes are documented in this file. Only published PyPI releases 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- [`truncated_mult`](https://pyrtl.readthedocs.io/en/latest/helpers.html#pyrtl.truncated_mult) multiplies two unsigned values and returns only the low bits of the product together with a 1-bit overflow flag, generating less combinational logic than a full multiplier followed by a slice.
+
 ## [1.0.3] - 2026-08-04
 
 ### Added

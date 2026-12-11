@@ -94,6 +94,7 @@ addition, subtraction, multiplication, comparison, and many others).
 .. autofunction:: pyrtl.signed_add
 .. autofunction:: pyrtl.signed_sub
 .. autofunction:: pyrtl.signed_mult
+.. autofunction:: pyrtl.truncated_mult
 .. autofunction:: pyrtl.signed_lt
 .. autofunction:: pyrtl.signed_le
 .. autofunction:: pyrtl.signed_gt
