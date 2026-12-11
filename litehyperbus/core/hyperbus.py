@@ -24,7 +24,8 @@ class HyperRAM(Module):
 
     This core favors portability and ease of use over performance.
     """
-    def __init__(self, pads, latency=6):
+    def __init__(self, pads, latency=6, variable_latency=False,
+                 latency_timeout=40):
         self.pads = pads
         self.bus  = bus = wishbone.Interface()
 
@@ -103,6 +104,18 @@ class HyperRAM(Module):
         # (default), latency is 2 x Latency count. We have 4 x sys_clk per RAM clock:
         latency_cycles = (latency * 2 * 4) - 4
 
+        # Variable Initial Latency (HyperRAM RWDS based) ------------------------------------------
+        # In variable initial latency mode the device drives RWDS high to announce an extended
+        # (longer) latency and low for the normal latency.  The level is sampled at the end of the
+        # configured initial latency, one RAM clock (4 x sys_clk) at a time, until RWDS is released.
+        # The whole RWDS bus is held at a uniform level while the device is still in latency, so we
+        # only look at the (sub-)byte(s) we are actually using.
+        rwds_wait      = Signal()
+        latency_extra  = Signal(8)
+        self.latency_timeout_error = Signal()
+        self.comb += rwds_wait.eq(variable_latency &
+            (rwds.i == Replicate(1, len(rwds.i))))
+
         # Bus Latch --------------------------------------------------------------------------------
         bus_adr   = Signal(32)
         bus_we    = Signal()
@@ -123,6 +136,8 @@ class HyperRAM(Module):
         self.submodules.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
             NextValue(first, 1),
+            NextValue(latency_extra, 0),
+            NextValue(self.latency_timeout_error, 0),
             If(bus.cyc & bus.stb,
                 If(clk_phase == 0,
                     NextValue(sr, ca),
@@ -144,13 +159,39 @@ class HyperRAM(Module):
         fsm.act("WAIT-LATENCY",
             # Set CSn.
             cs.eq(1),
-            # Wait for Latency cycles...
+            # Wait for the configured initial latency...
             If(cycles == (latency_cycles - 1),
                 # Latch Bus.
                 bus_latch.eq(1),
                 # Early Write Ack (to allow bursting).
                 bus.ack.eq(bus.we),
-                NextState("READ-WRITE-DATA0")
+                # Writes, or reads in fixed latency mode, start the data phase right away.
+                # In variable latency mode a read first has to check the device's RWDS level.
+                # bus.we (not the latched bus_we) is used here: the latch only takes effect on the
+                # next clock edge, while this transition is evaluated combinationally now.
+                If(bus.we | (variable_latency == 0),
+                    NextState("READ-WRITE-DATA0")
+                ).Else(
+                    NextState("WAIT-EXTENDED-LATENCY")
+                )
+            )
+        )
+        fsm.act("WAIT-EXTENDED-LATENCY",
+            # Set CSn.
+            cs.eq(1),
+            # One RAM clock == 4 sys_clk; sample RWDS at the end of each RAM clock.
+            If(clk_phase == 3,
+                # RWDS released (low): the device is ready, the first word is aligned next.
+                If(rwds_wait,
+                    # RWDS still high: the device asks to keep waiting, bounded by a timeout.
+                    NextValue(latency_extra, latency_extra + 1),
+                    If(latency_extra >= latency_timeout,
+                        NextValue(self.latency_timeout_error, 1),
+                        NextState("IDLE")
+                    )
+                ).Else(
+                    NextState("READ-WRITE-DATA0")
+                )
             )
         )
         states = {8:4, 16:2}[dw]
