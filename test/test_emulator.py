@@ -74,6 +74,48 @@ class TestEmulator(unittest.TestCase):
         with self.assertRaises(ValueError):
             SDEmulator(_DummyPlatform(), size=1000)
 
+    def test_sparse_store_backing_smaller_than_capacity(self):
+        # A two-block image on a card that declares 1 MiB (2048 blocks): only the requested number
+        # of physical blocks are allocated, while the reported capacity stays the full 1 MiB.
+        data = bytes(range(256))*4
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "sdcard.img")
+            with open(image, "wb") as f:
+                f.write(data)
+            dut = SDEmulator(_DummyPlatform(), size=1024*1024, image=image,
+                             sparse=True, max_blocks=16)
+        self.assertEqual(dut.nblocks, 2048)            # Declared logical capacity.
+        self.assertEqual(dut.physical_nblocks, 16)     # Backing storage.
+        self.assertEqual(dut.store.mem.depth, 16*512//4)
+        # The two image blocks are pre-mapped (the all-zero second block still counts as mapped).
+        self.assertEqual(dut.store.logical_nblocks, 2048)
+        self.assertEqual(_sd_link_params(dut), {"CSD_C_SIZE": 1}) # (1 + 1) * 512KB = 1 MiB.
+
+    def test_sparse_store_default_physical_tracks_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "sdcard.img")
+            with open(image, "wb") as f:
+                f.write(b"\x00"*512*3) # Three blocks.
+            dut = SDEmulator(_DummyPlatform(), size=1024*1024, image=image, sparse=True)
+        self.assertEqual(dut.physical_nblocks, 3)      # Default: one slot per image block.
+        self.assertEqual(dut.store.mem.depth, 3*512//4)
+
+    def test_sparse_store_validates_arguments(self):
+        # Sparse mode needs an explicit declared size.
+        with self.assertRaises(ValueError):
+            SDEmulator(_DummyPlatform(), sparse=True)
+        # The physical storage cannot hold fewer blocks than the image.
+        with tempfile.TemporaryDirectory() as d:
+            image = os.path.join(d, "sdcard.img")
+            with open(image, "wb") as f:
+                f.write(b"\x00"*512*4)
+            with self.assertRaises(ValueError):
+                SDEmulator(_DummyPlatform(), size=1024*1024, image=image,
+                           sparse=True, max_blocks=2)
+            # The physical storage cannot exceed the declared logical capacity.
+            with self.assertRaises(ValueError):
+                SDEmulator(_DummyPlatform(), size=512*1024, sparse=True, max_blocks=2048)
+
 
 if __name__ == "__main__":
     unittest.main()

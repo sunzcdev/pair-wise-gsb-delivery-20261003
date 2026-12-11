@@ -9,12 +9,12 @@ emulator proves and what it does not.
 
 | Item | Value |
 |---------------------|---------------------------------------------------------------------------|
-| Class | `SDEmulator(platform, size=None, image=None)` in `litesdcard/emulator/core.py` |
+| Class | `SDEmulator(platform, size=None, image=None, sparse=False, max_blocks=None)` in `litesdcard/emulator/core.py` |
 | Card model | Verilog `sd_phy` and `sd_link` (`litesdcard/emulator/verilog/`) |
 | License | Wrapper BSD-2-Clause; Verilog files Apache License 2.0 |
 | Modes | SD mode (1 or 4 DAT lines) and SPI mode; LiteSDCard uses SD mode |
 | Card type | High capacity (CSD version 2.00), 125 MiB reported by default |
-| Storage | One 512-byte buffer for all block addresses (default), or a block-addressed store |
+| Storage | One 512-byte buffer for all block addresses (default), a dense block-addressed store, or a sparse block-addressed store |
 | Clocks | Card clock from the PHY for the bit level, `sys` for the command logic |
 | Used by | `litex_sim --with-sdcard`, `add_sdcard(use_emulator=True)` |
 
@@ -80,11 +80,48 @@ two arguments:
 | None (default) | One 512-byte buffer for every block address; at power-up, its word index in each of its 128 words | 125 MiB (`C_SIZE` 249) |
 | `size` | `size` bytes of distinct blocks, zeros at power-up | `size` |
 | `image` | The raw disk image file, then zeros up to `size` | `size`, or the image size rounded up to 512 KiB |
+| `sparse=True` | Only `max_blocks` physical blocks, mapped on demand; the image blocks are pre-mapped | Full `size` |
 
 `size` must be a multiple of 512 KiB, the capacity unit of a CSD version 2.00, and the image must
 fit in it; the wrapper raises a `ValueError` otherwise. The store is a memory of the design,
 initialized from the image when it is built: a simulation or a bitstream holds a whole disk only
 when the memory can be that large.
+
+### Sparse store {#emu-sparse}
+
+A small image on a large dense store still allocates the whole capacity: a 1 KiB image loaded with
+`size=1 MiB` instantiates all 2048 blocks, and a plain read cannot tell an all-zero block that the
+image actually provides from an address the image never filled, since both read back as zeros.
+`sparse=True` builds the sparse test card instead. It keeps `max_blocks` physical blocks (by
+default, one per block the image provides) while the card still reports the full `size` capacity in
+its CSD, so growing the declared capacity no longer grows the backing storage beyond the blocks
+actually allowed. `SparseBlockStore` in `litesdcard/emulator/sparse.py` gives each address class a
+deterministic result:
+
+| Address class | Read | First write |
+|----------------------------------|------------------------------|------------------------------|
+| Mapped block (image or written) | Its stored content; `read_mapped` is high | Updates the same physical slot |
+| In range, never mapped | Zeros, like a fresh card; `read_mapped` is low | Allocates the next free slot, `write_accepted` |
+| At or beyond the capacity | Zeros, `read_in_range` is low | Rejected the same cycle, `write_rejected`; no storage change |
+
+The image blocks are pre-mapped, including an all-zero one, so their zeros are distinguishable from
+an unmapped block. Once every physical slot is used, a write to an unmapped in-range block is
+rejected rather than overwriting an existing block. The translation is purely combinational on the
+address the PHY presents, so an already-mapped sequential transfer keeps the single-cycle latency of
+the dense store (no added wait state); out-of-range requests are answered combinationally, with no
+retry loop. The store is reset-less: after a reset it returns the data saved in the build
+configuration, the pre-mapped image content. The card model still rejects out-of-range commands with
+`err_op_out_range` against the same reported capacity ([What the card reports](#emu-identity)).
+
+```python
+# 1 MiB card, but only the image blocks plus the requested spare slots are physically allocated.
+SDEmulator(platform, size=1024*1024, image="sdcard.img", sparse=True, max_blocks=16)
+```
+
+`add_sdcard(use_emulator=True)` only forwards `size` and `image` today, so a sparse store is built
+by instantiating `SDEmulator` directly (or by extending the integration to forward `sparse` and
+`max_blocks`); its `sparse_*` status signals expose the mapping and range class of every addressed
+block.
 
 `add_sdcard(use_emulator=True)` passes its `emulator_size` and `emulator_image` arguments to
 `SDEmulator` as `size` and `image`. Without them, as in `litex_sim --with-sdcard` and the
@@ -145,11 +182,12 @@ The emulator files are in `litesdcard/emulator/`; the PHY side is in `litesdcard
 | Function | File | Content |
 |----------------|-----------------------------------|---------------------------------------|
 | Wrapper | `core.py` | `SDEmulator`, block store, `sd_ll` clock domain |
+| Sparse store | `sparse.py` | `SparseBlockStore`: logical-to-physical mapping, range and write status |
 | Card bit level | `verilog/sd_phy.v` | `sd_phy` |
 | Commands, state | `verilog/sd_link.v` | `sd_link` |
 | Card registers | `verilog/sd_params.vh` | OCR, CID, CSD, SCR values |
 | Command indexes | `verilog/sd_const.vh` | CMD and ACMD constants |
-| Tests | `test/test_emulator.py` | Default buffer, size, image, addressing |
+| Tests | `test/test_emulator.py`, `test/test_sparse.py` | Default/size/image/sparse stores, addressing; sparse mapping, range, writes, throughput |
 
 Where to go next: [Getting started](#getting-started) for a first session with the emulator,
 [Simulation and verification](#simulation) for the test flow, [Core: commands, responses,

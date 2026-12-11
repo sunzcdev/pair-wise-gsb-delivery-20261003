@@ -6,6 +6,8 @@ import os
 
 from migen import *
 
+from litesdcard.emulator.sparse import SparseBlockStore, _WORDS_PER_BLOCK
+
 # Helpers ------------------------------------------------------------------------------------------
 
 _BLOCK_SIZE  = 512
@@ -31,6 +33,42 @@ def _sdemulator_store(size, image):
     data = data + bytes(size - len(data))
     init = [int.from_bytes(data[i:i+4], "big") for i in range(0, size, 4)] # Card sends MSB first.
     return size//_BLOCK_SIZE, init, size//_C_SIZE_UNIT - 1
+
+def _sdemulator_sparse_store(size, image, max_blocks):
+    """Return (logical_nblocks, physical_nblocks, init_mapped, init_words, csd_c_size) for a sparse
+    block store: the declared capacity still comes from `size`, but the backing storage only holds
+    `max_blocks` physical blocks, pre-loaded with the image."""
+    if size is None:
+        raise ValueError("SDEmulator sparse store needs an explicit declared size.")
+    if (size <= 0) or (size % _C_SIZE_UNIT):
+        raise ValueError(f"SDEmulator size must be a multiple of {_C_SIZE_UNIT} bytes ({size}).")
+    logical_nblocks = size//_BLOCK_SIZE
+
+    data = b""
+    if image is not None:
+        with open(image, "rb") as f:
+            data = f.read()
+    if len(data) > size:
+        raise ValueError(f"SDEmulator image ({len(data)} bytes) larger than size ({size} bytes).")
+
+    # Every block the image provides is pre-mapped, including an all-zero one: its zero content is
+    # then distinguishable from an in-range block the image never provided.
+    image_nblocks = (len(data) + _BLOCK_SIZE - 1)//_BLOCK_SIZE
+    if max_blocks is None:
+        max_blocks = max(1, image_nblocks)
+    if max_blocks <= 0:
+        raise ValueError(f"SDEmulator max_blocks must be positive ({max_blocks}).")
+    if max_blocks < image_nblocks:
+        raise ValueError(f"SDEmulator max_blocks ({max_blocks}) cannot hold the image "
+                         f"({image_nblocks} blocks).")
+    if max_blocks > logical_nblocks:
+        raise ValueError(f"SDEmulator max_blocks ({max_blocks}) exceeds the declared capacity "
+                         f"({logical_nblocks} blocks).")
+
+    init_mapped = {addr: addr for addr in range(image_nblocks)}
+    words = [int.from_bytes(data[i:i+4].ljust(4, b"\x00"), "big") # Card sends MSB first.
+             for i in range(0, image_nblocks*_BLOCK_SIZE, 4)]
+    return logical_nblocks, max_blocks, init_mapped, words, size//_C_SIZE_UNIT - 1
 
 # SDEmulator ---------------------------------------------------------------------------------------
 
@@ -59,8 +97,12 @@ class SDEmulator(Module):
        - size (bytes, multiple of 512KB) and/or image (raw disk image file): a block-addressed
          store, initialized from image (zeros when not provided/after its end), with the card
          capacity reported from size (default: image size rounded up to 512KB).
+       - sparse=True: a sparse block-addressed store. The card still reports the full `size`
+         capacity, but only max_blocks physical blocks are allocated (default: the blocks the image
+         provides). Mapped blocks read back their content, in-range unmapped blocks read as zeros,
+         and out-of-range addresses are rejected; see SparseBlockStore.
        """
-    def  __init__(self, platform, size=None, image=None):
+    def  __init__(self, platform, size=None, image=None, sparse=False, max_blocks=None):
         self.pads = pads = _sdemulator_pads()
 
         # The external SD clock drives a separate clock domain
@@ -68,13 +110,26 @@ class SDEmulator(Module):
         self.comb += self.cd_sd_ll.clk.eq(pads.clk)
 
         # Block Store.
-        nblocks, init, csd_c_size = _sdemulator_store(size, image)
-        self.nblocks = nblocks
-        self.specials.buffer = Memory(32, nblocks*_BLOCK_SIZE//4, init=init)
-        self.specials.internal_rd_port = self.buffer.get_port(clock_domain="sd_ll")
-        self.specials.internal_wr_port = self.buffer.get_port(write_capable=True, clock_domain="sd_ll")
+        self.sparse = sparse
+        if sparse:
+            (logical_nblocks, physical_nblocks, init_mapped, init_words,
+             csd_c_size) = _sdemulator_sparse_store(size, image, max_blocks)
+            self.nblocks = logical_nblocks
+            self.physical_nblocks = physical_nblocks
+            self.submodules.store = ClockDomainsRenamer("sd_ll")(
+                SparseBlockStore(logical_nblocks, physical_nblocks, init_mapped, init_words))
+        else:
+            nblocks, init, csd_c_size = _sdemulator_store(size, image)
+            self.nblocks = nblocks
+            self.specials.buffer = Memory(32, nblocks*_BLOCK_SIZE//4, init=init)
+            self.specials.internal_rd_port = self.buffer.get_port(clock_domain="sd_ll")
+            self.specials.internal_wr_port = self.buffer.get_port(write_capable=True, clock_domain="sd_ll")
         bram_rd_sd_addr = Signal(7) # Word address in the 512-bytes block.
         bram_wr_sd_addr = Signal(7) # Word address in the 512-bytes block.
+        bram_wr_sd_wren = Signal()
+        bram_wr_sd_data = Signal(32)
+        # The PHY also exposes its write-port read output; only the dense Memory store provides one.
+        bram_wr_sd_q_unused = self.internal_wr_port.dat_r if not sparse else Signal(32)
 
         # Communication between PHY and Link layers
         self.card_state       = Signal(4)
@@ -142,19 +197,51 @@ class SDEmulator(Module):
         self.block_read_go    = Signal()
         self.block_write_done = Signal()
 
+        # Sparse store status (only driven when sparse=True): the mapping and range class of the
+        # block the PHY is currently addressing, so a read's origin does not have to be inferred
+        # from the (possibly zero) data alone.
+        self.sparse_read_mapped    = Signal()
+        self.sparse_read_in_range  = Signal()
+        self.sparse_write_in_range = Signal()
+        self.sparse_write_accepted = Signal()
+        self.sparse_write_rejected = Signal()
+
         # Block Store addressing: Word address in block from the PHY, block from the Link (stable
         # during the block transfer).
-        if nblocks > 1:
-            block_bits = bits_for(nblocks - 1)
+        if sparse:
+            store = self.store
+            block_bits = store.block_bits + 1 # One extra bit so out-of-range blocks are not lost.
             self.comb += [
-                self.internal_rd_port.adr.eq(Cat(bram_rd_sd_addr, self.block_read_addr[:block_bits])),
-                self.internal_wr_port.adr.eq(Cat(bram_wr_sd_addr, self.block_write_addr[:block_bits])),
+                # Sparse store: full word address (block + word), the store does the translation.
+                store.rd_addr.eq(Cat(bram_rd_sd_addr, self.block_read_addr[:block_bits])),
+                store.wr_addr.eq(Cat(bram_wr_sd_addr, self.block_write_addr[:block_bits])),
+                store.wr_data.eq(bram_wr_sd_data),
+                store.wr_en.eq(bram_wr_sd_wren),
+                # Deterministic mapping/range status of the addressed blocks.
+                self.sparse_read_mapped.eq(store.read_mapped),
+                self.sparse_read_in_range.eq(store.read_in_range),
+                self.sparse_write_in_range.eq(store.write_in_range),
+                self.sparse_write_accepted.eq(store.write_accepted),
+                self.sparse_write_rejected.eq(store.write_rejected),
             ]
+            bram_rd_sd_q = store.rd_data
         else:
+            if nblocks > 1:
+                block_bits = bits_for(nblocks - 1)
+                self.comb += [
+                    self.internal_rd_port.adr.eq(Cat(bram_rd_sd_addr, self.block_read_addr[:block_bits])),
+                    self.internal_wr_port.adr.eq(Cat(bram_wr_sd_addr, self.block_write_addr[:block_bits])),
+                ]
+            else:
+                self.comb += [
+                    self.internal_rd_port.adr.eq(bram_rd_sd_addr),
+                    self.internal_wr_port.adr.eq(bram_wr_sd_addr),
+                ]
             self.comb += [
-                self.internal_rd_port.adr.eq(bram_rd_sd_addr),
-                self.internal_wr_port.adr.eq(bram_wr_sd_addr),
+                self.internal_wr_port.dat_w.eq(bram_wr_sd_data),
+                self.internal_wr_port.we.eq(bram_wr_sd_wren),
             ]
+            bram_rd_sd_q = self.internal_rd_port.dat_r
 
         self.specials += Instance("sd_phy",
             i_clk_50           = ClockSignal(),
@@ -193,11 +280,11 @@ class SDEmulator(Module):
             i_data_out_stop    = self.data_out_stop,
             o_data_out_done    = self.data_out_done,
             o_bram_rd_sd_addr  = bram_rd_sd_addr,
-            i_bram_rd_sd_q     = self.internal_rd_port.dat_r,
+            i_bram_rd_sd_q     = bram_rd_sd_q,
             o_bram_wr_sd_addr  = bram_wr_sd_addr,
-            o_bram_wr_sd_wren  = self.internal_wr_port.we,
-            o_bram_wr_sd_data  = self.internal_wr_port.dat_w,
-            i_bram_wr_sd_q     = self.internal_wr_port.dat_r,
+            o_bram_wr_sd_wren  = bram_wr_sd_wren,
+            o_bram_wr_sd_data  = bram_wr_sd_data,
+            i_bram_wr_sd_q     = bram_wr_sd_q_unused,
             o_idc              = self.phy_idc,
             o_odc              = self.phy_odc,
             o_istate           = self.phy_istate,
