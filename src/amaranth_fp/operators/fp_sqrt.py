@@ -4,6 +4,22 @@ Based on binary restoring square root algorithm, translated to Amaranth HDL.
 Operates on the internal FloPoCo format:
     [exception(2) | sign(1) | exponent(we) | mantissa(wf)]
 Exception encoding: 00=zero, 01=normal, 10=inf, 11=NaN.
+
+Special-value contract (matches IEEE 754 ``sqrt`` semantics on this encoding):
+
+* ``+0`` / ``-0`` (exception ``00``) pass through as signed zeros, keeping the
+  sign bit of the incoming item.  The sign tag is carried alongside the data
+  through every pipeline register so back-to-back items never swap metadata.
+* Positive finite normals are rounded to nearest-even at ``wf`` fraction bits
+  (at most 1 ULP; the restoring remainder supplies the sticky bit).
+* Negative finite inputs and negative infinity report the invalid state
+  (exception ``11``, canonical quiet NaN), which is distinct from the valid
+  signed-zero class ``00``.
+* Positive infinity maps to positive infinity; NaN propagates as NaN.
+
+The datapath is fully pipelined with one item accepted and one result produced
+per clock cycle after ``latency == 5`` cycles; register state scales with the
+format width and the fixed number of in-flight pipeline stages.
 """
 from __future__ import annotations
 
@@ -103,14 +119,16 @@ class FPSqrt(PipelinedComponent):
 
         # ── Stage 0 → 1 pipeline register ──
         exc_result_r1 = Signal(2, name="exc_result_r1")
+        sign_r1 = Signal(name="sign_r1")
         result_exp_r1 = Signal(we + 2, name="result_exp_r1")
         radicand_ext_r1 = Signal(rad_total, name="radicand_ext_r1")
         m.d.sync += [
             exc_result_r1.eq(exc_result),
+            sign_r1.eq(a_sign),
             result_exp_r1.eq(result_exp),
             radicand_ext_r1.eq(radicand_ext),
         ]
-        for s in [exc_result_r1, result_exp_r1, radicand_ext_r1]:
+        for s in [exc_result_r1, sign_r1, result_exp_r1, radicand_ext_r1]:
             self.add_latency(s, 1)
 
         # ==================================================================
@@ -170,15 +188,17 @@ class FPSqrt(PipelinedComponent):
         rem_r2 = Signal(rem_width, name="rem_r2")
         radicand_ext_r2 = Signal(rad_total, name="radicand_ext_r2")
         exc_result_r2 = Signal(2, name="exc_result_r2")
+        sign_r2 = Signal(name="sign_r2")
         result_exp_r2 = Signal(we + 2, name="result_exp_r2")
         m.d.sync += [
             q_r2.eq(partial_q),
             rem_r2.eq(rem_cur),
             radicand_ext_r2.eq(radicand_ext_r1),
             exc_result_r2.eq(exc_result_r1),
+            sign_r2.eq(sign_r1),
             result_exp_r2.eq(result_exp_r1),
         ]
-        for s in [q_r2, rem_r2, radicand_ext_r2, exc_result_r2, result_exp_r2]:
+        for s in [q_r2, rem_r2, radicand_ext_r2, exc_result_r2, sign_r2, result_exp_r2]:
             self.add_latency(s, 2)
 
         # ==================================================================
@@ -235,14 +255,16 @@ class FPSqrt(PipelinedComponent):
         sqrt_result_r3 = Signal(n_bits, name="sqrt_result_r3")
         final_rem_nz_r3 = Signal(name="final_rem_nz_r3")
         exc_result_r3 = Signal(2, name="exc_result_r3")
+        sign_r3 = Signal(name="sign_r3")
         result_exp_r3 = Signal(we + 2, name="result_exp_r3")
         m.d.sync += [
             sqrt_result_r3.eq(sqrt_result),
             final_rem_nz_r3.eq(final_rem_nonzero),
             exc_result_r3.eq(exc_result_r2),
+            sign_r3.eq(sign_r2),
             result_exp_r3.eq(result_exp_r2),
         ]
-        for s in [sqrt_result_r3, final_rem_nz_r3, exc_result_r3, result_exp_r3]:
+        for s in [sqrt_result_r3, final_rem_nz_r3, exc_result_r3, sign_r3, result_exp_r3]:
             self.add_latency(s, 3)
 
         # ==================================================================
@@ -288,12 +310,14 @@ class FPSqrt(PipelinedComponent):
         rounded_mant_r4 = Signal(wf, name="rounded_mant_r4")
         final_exp_r4 = Signal(we + 2, name="final_exp_r4")
         exc_result_r4 = Signal(2, name="exc_result_r4")
+        sign_r4 = Signal(name="sign_r4")
         m.d.sync += [
             rounded_mant_r4.eq(rounded_mant),
             final_exp_r4.eq(final_exp),
             exc_result_r4.eq(exc_result_r3),
+            sign_r4.eq(sign_r3),
         ]
-        for s in [rounded_mant_r4, final_exp_r4, exc_result_r4]:
+        for s in [rounded_mant_r4, final_exp_r4, exc_result_r4, sign_r4]:
             self.add_latency(s, 4)
 
         # ==================================================================
@@ -329,8 +353,12 @@ class FPSqrt(PipelinedComponent):
                 final_e.eq(0),
             ]
 
+        # Signed zeros are valid results whose sign carries the side of the
+        # threshold the measurement arrived from, so the per-item sign tag
+        # must survive to the output for exception class 00.  Normal results
+        # and the canonical invalid/NaN and +inf encodings are sign-clear.
         result_sign_val = Signal(name="result_sign_val")
-        m.d.comb += result_sign_val.eq(0)
+        m.d.comb += result_sign_val.eq(Mux(final_exc == 0b00, sign_r4, 0))
 
         # ── Stage 4 → 5 pipeline register (output) ──
         o_r5 = Signal(fmt.width, name="o_r5")
