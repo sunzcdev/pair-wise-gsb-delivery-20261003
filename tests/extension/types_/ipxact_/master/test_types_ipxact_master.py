@@ -787,10 +787,10 @@ module _memory_wreq_fifo
   assign is_full = (head + 1 & 7) == tail;
   assign is_almost_full = (head + 2 & 7) == tail;
   wire [41-1:0] rdata;
-  assign _memory_wreq_fifo_full = is_full;
-  assign _memory_wreq_fifo_almost_full = is_almost_full || is_full;
-  assign _memory_wreq_fifo_empty = is_empty;
-  assign _memory_wreq_fifo_almost_empty = is_almost_empty || is_empty;
+  assign _memory_wreq_fifo_full = is_full || RST;
+  assign _memory_wreq_fifo_almost_full = is_almost_full || is_full || RST;
+  assign _memory_wreq_fifo_empty = is_empty || RST;
+  assign _memory_wreq_fifo_almost_empty = is_almost_empty || is_empty || RST;
   assign rdata = mem[tail];
   assign _memory_wreq_fifo_rdata = rdata;
 
@@ -840,10 +840,10 @@ module _memory_rreq_fifo
   assign is_full = (head + 1 & 7) == tail;
   assign is_almost_full = (head + 2 & 7) == tail;
   wire [41-1:0] rdata;
-  assign _memory_rreq_fifo_full = is_full;
-  assign _memory_rreq_fifo_almost_full = is_almost_full || is_full;
-  assign _memory_rreq_fifo_empty = is_empty;
-  assign _memory_rreq_fifo_almost_empty = is_almost_empty || is_empty;
+  assign _memory_rreq_fifo_full = is_full || RST;
+  assign _memory_rreq_fifo_almost_full = is_almost_full || is_full || RST;
+  assign _memory_rreq_fifo_empty = is_empty || RST;
+  assign _memory_rreq_fifo_almost_empty = is_almost_empty || is_empty || RST;
   assign rdata = mem[tail];
   assign _memory_rreq_fifo_rdata = rdata;
 
@@ -893,10 +893,10 @@ module _memory_wdata_fifo
   assign is_full = (head + 1 & 7) == tail;
   assign is_almost_full = (head + 2 & 7) == tail;
   wire [37-1:0] rdata;
-  assign _memory_wdata_fifo_full = is_full;
-  assign _memory_wdata_fifo_almost_full = is_almost_full || is_full;
-  assign _memory_wdata_fifo_empty = is_empty;
-  assign _memory_wdata_fifo_almost_empty = is_almost_empty || is_empty;
+  assign _memory_wdata_fifo_full = is_full || RST;
+  assign _memory_wdata_fifo_almost_full = is_almost_full || is_full || RST;
+  assign _memory_wdata_fifo_empty = is_empty || RST;
+  assign _memory_wdata_fifo_almost_empty = is_almost_empty || is_empty || RST;
   assign rdata = mem[tail];
   assign _memory_wdata_fifo_rdata = rdata;
 
@@ -993,7 +993,7 @@ module main
   reg _sb_myaxi_writedata_tmp_valid_10;
   wire [37-1:0] _sb_myaxi_writedata_next_data_11;
   wire _sb_myaxi_writedata_next_valid_12;
-  assign _sb_myaxi_writedata_ready_8 = !_sb_myaxi_writedata_tmp_valid_10;
+  assign _sb_myaxi_writedata_ready_8 = !RST && !_sb_myaxi_writedata_tmp_valid_10;
   assign _sb_myaxi_writedata_next_data_11 = (_sb_myaxi_writedata_tmp_valid_10)? _sb_myaxi_writedata_tmp_data_9 : _sb_myaxi_writedata_s_data_3;
   assign _sb_myaxi_writedata_next_valid_12 = _sb_myaxi_writedata_tmp_valid_10 || _sb_myaxi_writedata_s_valid_4;
   wire _sb_myaxi_writedata_m_value_13;
@@ -1006,8 +1006,8 @@ module main
   assign myaxi_wdata = _sb_myaxi_writedata_m_value_15;
   assign myaxi_wstrb = _sb_myaxi_writedata_m_value_14;
   assign myaxi_wlast = _sb_myaxi_writedata_m_value_13;
-  assign myaxi_wvalid = _sb_myaxi_writedata_valid_7;
-  assign myaxi_bready = 1;
+  assign myaxi_wvalid = !RST && _sb_myaxi_writedata_valid_7;
+  assign myaxi_bready = !RST;
   assign myaxi_arsize = 2;
   assign myaxi_arburst = 1;
   assign myaxi_arlock = 0;
@@ -1036,7 +1036,7 @@ module main
   reg _sb_myaxi_readdata_tmp_valid_25;
   wire [33-1:0] _sb_myaxi_readdata_next_data_26;
   wire _sb_myaxi_readdata_next_valid_27;
-  assign _sb_myaxi_readdata_ready_23 = !_sb_myaxi_readdata_tmp_valid_25;
+  assign _sb_myaxi_readdata_ready_23 = !RST && !_sb_myaxi_readdata_tmp_valid_25;
   assign _sb_myaxi_readdata_next_data_26 = (_sb_myaxi_readdata_tmp_valid_25)? _sb_myaxi_readdata_tmp_data_24 : _sb_myaxi_readdata_s_data_18;
   assign _sb_myaxi_readdata_next_valid_27 = _sb_myaxi_readdata_tmp_valid_25 || _sb_myaxi_readdata_s_valid_19;
   wire _sb_myaxi_readdata_m_value_28;
@@ -1045,7 +1045,7 @@ module main
   assign _sb_myaxi_readdata_m_value_29 = _sb_myaxi_readdata_data_21[31:0];
   assign _myaxi_rdata_sb_0 = _sb_myaxi_readdata_m_value_29;
   assign _myaxi_rlast_sb_0 = _sb_myaxi_readdata_m_value_28;
-  assign _myaxi_rvalid_sb_0 = _sb_myaxi_readdata_valid_22;
+  assign _myaxi_rvalid_sb_0 = !RST && _sb_myaxi_readdata_valid_22;
   assign myaxi_rready = _sb_myaxi_readdata_ready_23;
   reg [3-1:0] _myaxi_outstanding_wcount;
   wire _myaxi_has_outstanding_write;

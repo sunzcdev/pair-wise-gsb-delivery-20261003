@@ -98,7 +98,10 @@ def make_skidbuffer(m, clk, rst,
     next_data = m.TmpWireLike(s_data, prefix=prefix + '_next_data')
     next_valid = m.TmpWire(prefix=prefix + '_next_valid')
 
-    s_ready.assign(vtypes.Not(tmp_valid))
+    if rst is None:
+        s_ready.assign(vtypes.Not(tmp_valid))
+    else:
+        s_ready.assign(vtypes.Ands(vtypes.Not(rst), vtypes.Not(tmp_valid)))
 
     next_data.assign(vtypes.Mux(tmp_valid, tmp_data, s_data))
     next_valid.assign(vtypes.Ors(tmp_valid, s_valid))
@@ -117,4 +120,6 @@ def make_skidbuffer(m, clk, rst,
         tmp_valid(0)
     )
 
-    return m_data, m_valid, s_ready
+    if rst is None:
+        return m_data, m_valid, s_ready
+    return m_data, vtypes.Ands(vtypes.Not(rst), m_valid), s_ready

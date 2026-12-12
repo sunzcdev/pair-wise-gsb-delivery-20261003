@@ -606,7 +606,7 @@ class AxiMasterWriteResponse(AxiWriteResponse):
         self.rst = rst
 
         # default values
-        self.bready.assign(1)
+        self.bready.assign(1 if rst is None else vtypes.Not(rst))
 
     def connect(self, ports, name):
         if "_".join([name, "bid"]) in ports:
@@ -1014,7 +1014,7 @@ class AxiLiteMasterWriteResponse(AxiLiteWriteResponse):
         self.rst = rst
 
         # default values
-        self.bready.assign(1)
+        self.bready.assign(1 if rst is None else vtypes.Not(rst))
 
     def connect(self, ports, name):
         bresp = ports["_".join([name, "bresp"])]

@@ -616,10 +616,10 @@ module _axi_a_read_req_fifo
   assign is_full = (head + 1 & 7) == tail;
   assign is_almost_full = (head + 2 & 7) == tail;
   wire [105-1:0] rdata;
-  assign _axi_a_read_req_fifo_full = is_full;
-  assign _axi_a_read_req_fifo_almost_full = is_almost_full || is_full;
-  assign _axi_a_read_req_fifo_empty = is_empty;
-  assign _axi_a_read_req_fifo_almost_empty = is_almost_empty || is_empty;
+  assign _axi_a_read_req_fifo_full = is_full || RST;
+  assign _axi_a_read_req_fifo_almost_full = is_almost_full || is_full || RST;
+  assign _axi_a_read_req_fifo_empty = is_empty || RST;
+  assign _axi_a_read_req_fifo_almost_empty = is_almost_empty || is_empty || RST;
   assign rdata = mem[tail];
   assign _axi_a_read_req_fifo_rdata = rdata;
 
@@ -669,10 +669,10 @@ module _axi_b_write_req_fifo
   assign is_full = (head + 1 & 7) == tail;
   assign is_almost_full = (head + 2 & 7) == tail;
   wire [105-1:0] rdata;
-  assign _axi_b_write_req_fifo_full = is_full;
-  assign _axi_b_write_req_fifo_almost_full = is_almost_full || is_full;
-  assign _axi_b_write_req_fifo_empty = is_empty;
-  assign _axi_b_write_req_fifo_almost_empty = is_almost_empty || is_empty;
+  assign _axi_b_write_req_fifo_full = is_full || RST;
+  assign _axi_b_write_req_fifo_almost_full = is_almost_full || is_full || RST;
+  assign _axi_b_write_req_fifo_empty = is_empty || RST;
+  assign _axi_b_write_req_fifo_almost_empty = is_almost_empty || is_empty || RST;
   assign rdata = mem[tail];
   assign _axi_b_write_req_fifo_rdata = rdata;
 

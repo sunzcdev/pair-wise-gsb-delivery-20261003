@@ -124,10 +124,11 @@ def mkFifoDefinition(name, datawidth=32, addrwidth=4,
     else:
         rdata = m.Wire('rdata', datawidth)
 
-    wif.full.assign(is_full)
-    wif.almost_full.assign(vtypes.Ors(is_almost_full, is_full))
-    rif.empty.assign(is_empty)
-    rif.almost_empty.assign(vtypes.Ors(is_almost_empty, is_empty))
+    reset_flag = 0 if rst is None else rst
+    wif.full.assign(vtypes.Ors(is_full, reset_flag))
+    wif.almost_full.assign(vtypes.Ors(is_almost_full, is_full, reset_flag))
+    rif.empty.assign(vtypes.Ors(is_empty, reset_flag))
+    rif.almost_empty.assign(vtypes.Ors(is_almost_empty, is_empty, reset_flag))
 
     seq = Seq(m, '', clk, rst)
 
