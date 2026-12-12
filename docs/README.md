@@ -193,7 +193,30 @@ All operators use internal FloPoCo format. Port widths are `fmt.width` bits.
 | `FPNeg` | [`fp_neg.py`](../src/amaranth_fp/operators/fp_neg.py) | `a` | `o` | 1 | Flips sign bit |
 | `FPMin` | [`fp_minmax.py`](../src/amaranth_fp/operators/fp_minmax.py) | `a`, `b` | `o` | 3 | Uses FPComparator |
 | `FPMax` | [`fp_minmax.py`](../src/amaranth_fp/operators/fp_minmax.py) | `a`, `b` | `o` | 3 | Uses FPComparator |
-| `FPComparator` | [`fp_cmp.py`](../src/amaranth_fp/operators/fp_cmp.py) | `a`, `b` | `lt`, `eq`, `gt`, `unordered` | 2 | Sign/magnitude compare |
+| `FPComparator` | [`fp_cmp.py`](../src/amaranth_fp/operators/fp_cmp.py) | `a`, `b` | `lt`, `eq`, `gt`, `unordered` | 2 | Single ordered/unordered convention; tail-insensitive specials |
+
+#### `FPComparator` comparison convention
+
+`FPComparator` consumes the internal FloPoCo encoding `[exception(2) | sign(1) | exponent(we) | mantissa(wf)]`
+and always asserts exactly one of `lt`/`eq`/`gt`/`unordered` per accepted pair:
+
+- Any NaN (`exception == 0b11`) on either side → `unordered` (the three ordered flags are low).
+- `+0` and `-0` (`exception == 0b00`) are the same numeric zero and compare `eq`; the sign bit of a zero does not make it negative.
+- Infinity (`exception == 0b10`) is the extreme of its sign: `+inf` is above every finite value and `-inf` below every finite value. The exponent/mantissa "tail" fields of infinity and zero are ignored, so same-signed infinities from different upstream encoders compare `eq` even when their unused bits differ.
+- Finite values (`exception == 0b01`) order by sign, then exponent, then mantissa.
+
+The default constructor `FPComparator(fmt)` keeps the original ports and a fixed two-cycle latency with one new pair accepted per cycle; the outputs of a pair presented in cycle `c` are visible two cycles later.
+
+Pass `flow_control=True` to add a standard valid/ready handshake:
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `in_valid` | in | Operand pair `a`/`b` is valid |
+| `in_ready` | out | Comparator can accept a pair this cycle |
+| `out_valid` | out | The four flags hold a delivered result |
+| `out_ready` | in | Consumer accepts the presented result |
+
+The elastic path is the same two-stage datapath with two fixed pipeline banks (registers only, independent of the number of samples). While `out_ready` is low the presented flags stay stable; pairs already admitted continue to drain in order, and each result is marked by its own `out_valid` pulse so repeated identical states remain individually countable. With `out_ready` tied high the block sustains one pair per cycle at the same two-cycle latency.
 
 ---
 
