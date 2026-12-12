@@ -207,10 +207,38 @@ AXI frontend offers ([AXI](#fe-axi)). The table below lists the registers of the
 | `sec` | Beats with a corrected single-bit error |
 | `ded` | Beats with a detected double-bit error |
 | `bitsel`, `bitcnt` | With `with_ecc_bit_stats`: corrected errors of the DQ bit `bitsel` |
+| `rdsel`, `rdpop`, `rdlevel`, `rddata` | With `with_ecc_read_status`: per-read status FIFO of the `rdsel` phase |
 
 The per-bit counters cost about 4000 flip-flops on a 72-bit 1:4 PHY and stay off the data path. The
 read eye scan of the BIOS CK phase leveling uses them when they exist ([Per-family
 differences](#cal-families)). [Port ECC](#fe-ecc) compares this ECC with the ECC of a port.
+
+### DFI ECC read status
+
+A read can span several DFI phases, and the global `sec`/`ded` counters only give cumulative beat
+counts: with an error in one phase the software cannot tell which phase, or which of two reads with
+the same count, actually failed - and once the reader stalls it can no longer tie an observed
+correction to a read in flight. With `with_ecc_read_status` each DFI phase gets a small FIFO of read
+status records. Every *accepted* read phase (a phase that actually carried data, not an idle slot)
+pushes one record, holding:
+
+- the **per-phase read id**, a sequence number local to that phase, so two reads that produce the
+  same global count can still be located individually;
+- the **corrected data** the decoder delivered;
+- the phase's **`sec`/`ded`** flags, so a real invalid phase, a single-bit repair and a double-bit
+  fault are told apart;
+- the **enable** state the decode actually used, so observing the raw data with correction switched
+  off is distinguishable from a corrected read - toggling `enable` never rewrites a record already
+  accepted.
+
+A phase without new data pushes nothing, so an idle phase never reuses the flags of the previous
+read. The FIFO is read through the `rdsel`/`rdpop`/`rdlevel`/`rddata` CSRs: select a phase, inspect
+the oldest pending record in `rddata` and its fill level in `rdlevel`, then write `rdpop` to accept
+it. The FIFO depth is only the number of reads a stalled reader can leave pending, not the wait
+itself: a long idle period with no data phases does not grow it, and a full FIFO simply stops
+accepting records. The whole block is a few registers and a bounded FIFO per phase, off the data
+path: it neither changes the decoded data rate nor adds a pipeline stage to it. The existing
+`enable`/`clear`/`sec`/`ded` interface keeps its meaning and stays available alongside it.
 
 ## Clock domains {#arch-clocks}
 

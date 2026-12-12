@@ -825,9 +825,10 @@ class LiteDRAMCore(SoCCore):
                 controller_settings_kwargs[name] = core_config[name]
         controller_settings = controller_settings = ControllerSettings(**controller_settings_kwargs)
 
-        # Collect DFI ECC Settings (core/ecc.py: SECDED on a 72-bit channel, per-DQ error counters).
+        # Collect DFI ECC Settings (core/ecc.py: SECDED on a 72-bit channel, per-DQ error counters,
+        # optional per-read status FIFOs).
         sdram_kwargs = {}
-        for name in ["with_ecc", "with_ecc_bit_stats"]:
+        for name in ["with_ecc", "with_ecc_bit_stats", "with_ecc_read_status"]:
             if core_config.get(name, None) is not None:
                 sdram_kwargs[name] = core_config[name]
 

@@ -15,7 +15,8 @@ from litedram.core.crossbar import LiteDRAMCrossbar
 # Core ---------------------------------------------------------------------------------------------
 
 class LiteDRAMCore(Module, AutoCSR):
-    def __init__(self, phy, geom_settings, timing_settings, clk_freq, with_ecc=False, with_ecc_bit_stats=False, **kwargs):
+    def __init__(self, phy, geom_settings, timing_settings, clk_freq, with_ecc=False, with_ecc_bit_stats=False,
+        with_ecc_read_status=False, **kwargs):
         # with_ecc: SECDED on the PHY's ECC lanes (72-bit beats, see core/ecc.py). The controller
         # then sees 64 data bits per beat; the DFI injector keeps the raw PHY width (calibration).
         # with_ecc_bit_stats: with the ECC, a corrected-error counter per DQ bit (bitsel/bitcnt
@@ -24,6 +25,11 @@ class LiteDRAMCore(Module, AutoCSR):
         # off the data path. Off by default: the BIOS read-eye scan uses the counters when present
         # (CSR_SDRAM_ECC_BITSEL_ADDR) and otherwise finds the failing bits one at a time with the
         # beat counters; enable it for a faster scan or to see which DQ fail in operation.
+        # with_ecc_read_status: with the ECC, a small per-DFI-phase FIFO of per-read status records
+        # (rdsel/rdpop/rdlevel/rddata CSRs): each accepted read phase is stored with its corrected
+        # data, sec/ded flags, the correction enable in force and a per-phase read id, so an error can
+        # be traced to the exact phase and read even while the reader is stalled. Off by default; it is
+        # a few registers and a bounded FIFO per phase, all off the data path.
         self.submodules.dfii = DFIInjector(
             addressbits   = max(geom_settings.addressbits, getattr(phy, "addressbits", 0)),
             bankbits      = max(geom_settings.bankbits, getattr(phy, "bankbits", 0)),
@@ -51,7 +57,8 @@ class LiteDRAMCore(Module, AutoCSR):
                 nranks           = phy.settings.nranks,
                 phy_dfi_databits = phy.settings.dfi_databits,
                 nphases          = phy.settings.nphases,
-                with_bit_stats   = with_ecc_bit_stats)
+                with_bit_stats   = with_ecc_bit_stats,
+                with_read_status = with_ecc_read_status)
             self.comb += controller.dfi.connect(ecc.slave)
             self.comb += ecc.master.connect(self.dfii.slave)
         else:

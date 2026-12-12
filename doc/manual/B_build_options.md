@@ -100,6 +100,7 @@ the default only when present. Two more keys add the DFI ECC of the core:
 |-----------------------------------------|---------------|----------------------------------------------|
 | `with_ecc` | `False` | SECDED on a 72-bit memory (nine byte groups) |
 | `with_ecc_bit_stats` | `False` | With the ECC, a corrected-error counter per data line |
+| `with_ecc_read_status` | `False` | With the ECC, a per-phase FIFO of per-read status (data, sec/ded, enable and read id) |
 
 ### User ports {#opt-gen-ports}
 
