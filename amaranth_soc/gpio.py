@@ -5,7 +5,7 @@ from amaranth.lib.wiring import In, Out, flipped, connect
 from . import csr
 
 
-__all__ = ["PinMode", "PinSignature", "Peripheral"]
+__all__ = ["PinMode", "DriveStatus", "PinSignature", "Peripheral"]
 
 
 class PinMode(enum.Enum, shape=unsigned(2)):
@@ -38,6 +38,38 @@ class PinMode(enum.Enum, shape=unsigned(2)):
     #: The pin output is disabled but remains connected to its :class:`Peripheral.Output` field.
     #: Its :attr:`Peripheral.alt_mode` bit is wired to 1.
     ALTERNATE = 0b11
+
+
+class DriveStatus(enum.Enum, shape=unsigned(2)):
+    """Drive observation status of one GPIO pin.
+
+    The status is only meaningful for the current drive generation of a pin. A pin is judged
+    only while its output enable is asserted from the actual pin waveform:
+
+    * push-pull mode drives the current :class:`Peripheral.Output` value;
+    * open-drain mode drives ``0`` while :class:`Peripheral.Output` is ``0``;
+    * input-only, alternate, and released open-drain configurations do not drive the line.
+
+    A newly started drive generation remains :attr:`PENDING` until the configured observation
+    window has elapsed. The synchronized input value is then compared with the value currently
+    driven by the pin. A stale sample from an earlier generation can therefore never confirm a
+    later write.
+    """
+
+    #: The pin is not actively driving the line. No drive judgement is performed.
+    RELEASED = 0b00
+
+    #: The pin is driving the line, but the observation window for its current driven value
+    #: has not elapsed yet.
+    PENDING = 0b01
+
+    #: The observation window elapsed and the synchronized pin value matches the driven value.
+    CONFIRMED = 0b10
+
+    #: The observation window elapsed and the synchronized pin value does not match the driven
+    #: value. This indicates a sustained external drive conflict or an inability to reach the
+    #: requested level.
+    CONFLICT = 0b11
 
 
 class PinSignature(wiring.Signature):
@@ -227,6 +259,80 @@ class Peripheral(wiring.Component):
                 "pin": [pin_fields for _ in range(pin_count)],
             })
 
+    class Status(csr.Register, access="r"):
+        """Drive observation status register.
+
+        This :class:`csr.Register` contains an array of ``pin_count`` read-only fields. Each
+        field is 2-bit wide and uses :class:`DriveStatus` values. The fields are packed in pin
+        order and span as many CSR data words as required.
+
+        The register independently reports the current observation state of every pin. Software
+        can select pins in :attr:`DriveStatus.PENDING`, :attr:`DriveStatus.CONFIRMED`, or
+        :attr:`DriveStatus.CONFLICT` by decoding the corresponding two-bit field.
+
+        If ``pin_count`` is 8, then the register has the following fields:
+
+        .. bitfield::
+            :bits: 16
+
+                [
+                    { "name": "pin[0]", "bits": 2, "attr": "R" },
+                    { "name": "pin[1]", "bits": 2, "attr": "R" },
+                    { "name": "pin[2]", "bits": 2, "attr": "R" },
+                    { "name": "pin[3]", "bits": 2, "attr": "R" },
+                    { "name": "pin[4]", "bits": 2, "attr": "R" },
+                    { "name": "pin[5]", "bits": 2, "attr": "R" },
+                    { "name": "pin[6]", "bits": 2, "attr": "R" },
+                    { "name": "pin[7]", "bits": 2, "attr": "R" },
+                ]
+
+        Parameters
+        ----------
+        pin_count : :class:`int`
+            Number of GPIO pins.
+        """
+        def __init__(self, pin_count):
+            super().__init__({
+                "pin": [csr.Field(csr.action.R, DriveStatus) for _ in range(pin_count)],
+            })
+
+    class Conflict(csr.Register, access="rw"):
+        """Latched drive conflict register.
+
+        This :class:`csr.Register` contains an array of ``pin_count`` read/write-one-to-clear
+        1-bit fields. A field is set when its pin enters the live :attr:`DriveStatus.CONFLICT`
+        state and remains set after the line temporarily recovers. Writing ``1`` to a field clears
+        it; writing ``0`` leaves it unchanged.
+
+        The current, non-latched conflict state is available from :class:`Status`. This register
+        preserves traceability of conflicts that were present earlier and may already have ended.
+
+        If ``pin_count`` is 8, then the register has the following fields:
+
+        .. bitfield::
+            :bits: 8
+
+                [
+                    { "name": "pin[0]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[1]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[2]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[3]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[4]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[5]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[6]", "bits": 1, "attr": "RW1C" },
+                    { "name": "pin[7]", "bits": 1, "attr": "RW1C" },
+                ]
+
+        Parameters
+        ----------
+        pin_count : :class:`int`
+            Number of GPIO pins.
+        """
+        def __init__(self, pin_count):
+            super().__init__({
+                "pin": [csr.Field(csr.action.RW1C, unsigned(1)) for _ in range(pin_count)],
+            })
+
     """GPIO peripheral.
 
     Parameters
@@ -240,6 +346,12 @@ class Peripheral(wiring.Component):
     input_stages : :class:`int`
         Number of synchronization stages between pin inputs and the :class:`~Peripheral.Input`
         register. Optional. Defaults to ``2``.
+    observe_cycles : :class:`int`
+        Number of synchronization clock cycles in the observation window for each new drive
+        generation. A matching or mismatching synchronized sample is only accepted after this
+        window. It must be greater than ``input_stages`` so that the new driven value has passed
+        through the input synchronizer before judgement. Optional. Defaults to
+        ``input_stages + 2``.
 
     Attributes
     ----------
@@ -256,31 +368,78 @@ class Peripheral(wiring.Component):
         If ``pin_count`` is not a positive integer.
     :exc:`TypeError`
         If ``input_stages`` is not a non-negative integer.
+    :exc:`TypeError`
+        If ``observe_cycles`` is not a non-negative integer.
+    :exc:`ValueError`
+        If ``observe_cycles`` is not greater than ``input_stages``.
     """
-    def __init__(self, *, pin_count, addr_width, data_width, input_stages=2):
+    def __init__(self, *, pin_count, addr_width, data_width, input_stages=2,
+                 observe_cycles=None):
         if not isinstance(pin_count, int) or pin_count <= 0:
             raise TypeError(f"Pin count must be a positive integer, not {pin_count!r}")
         if not isinstance(input_stages, int) or input_stages < 0:
             raise TypeError(f"Input stages must be a non-negative integer, not {input_stages!r}")
+        if observe_cycles is None:
+            observe_cycles = input_stages + 2
+        if isinstance(observe_cycles, bool) or not isinstance(observe_cycles, int) or \
+                observe_cycles < 0:
+            raise TypeError(f"Observation cycles must be a non-negative integer, not "
+                            f"{observe_cycles!r}")
+        if observe_cycles <= input_stages:
+            raise ValueError(f"Observation cycles must be greater than input stages "
+                             f"{input_stages}, not {observe_cycles}")
 
-        regs = csr.Builder(addr_width=addr_width, data_width=data_width)
+        mode     = self.Mode(pin_count)
+        input    = self.Input(pin_count)
+        output   = self.Output(pin_count)
+        setclr   = self.SetClr(pin_count)
+        status   = self.Status(pin_count)
+        conflict = self.Conflict(pin_count)
 
-        self._mode   = regs.add("Mode",   self.Mode(pin_count))
-        self._input  = regs.add("Input",  self.Input(pin_count))
-        self._output = regs.add("Output", self.Output(pin_count))
-        self._setclr = regs.add("SetClr", self.SetClr(pin_count))
+        def build_memory_map(address_width):
+            builder = csr.Builder(addr_width=address_width, data_width=data_width)
+            builder.add("Mode",     mode)
+            builder.add("Input",    input)
+            builder.add("Output",   output)
+            builder.add("SetClr",   setclr)
+            builder.add("Status",   status)
+            builder.add("Conflict", conflict)
+            return builder.as_memory_map()
 
-        self._bridge = csr.Bridge(regs.as_memory_map())
+        # The requested address width is a minimum. Adding observation registers can require more
+        # address words than the four legacy registers; widen only the bus address width when the
+        # map does not fit. Legacy register names and implicit addresses remain in their original
+        # order and locations.
+        bus_addr_width = addr_width
+        while True:
+            try:
+                memory_map = build_memory_map(bus_addr_width)
+            except ValueError as error:
+                if "out of bounds" not in str(error):
+                    raise
+                bus_addr_width += 1
+            else:
+                break
+
+        self._mode     = mode
+        self._input    = input
+        self._output   = output
+        self._setclr   = setclr
+        self._status   = status
+        self._conflict = conflict
+
+        self._bridge = csr.Bridge(memory_map)
 
         super().__init__({
-            "bus":      In(csr.Signature(addr_width=addr_width, data_width=data_width)),
+            "bus":      In(csr.Signature(addr_width=bus_addr_width, data_width=data_width)),
             "pins":     Out(PinSignature()).array(pin_count),
             "alt_mode": Out(unsigned(pin_count)),
         })
         self.bus.memory_map = self._bridge.bus.memory_map
 
-        self._pin_count    = pin_count
-        self._input_stages = input_stages
+        self._pin_count      = pin_count
+        self._input_stages   = input_stages
+        self._observe_cycles = observe_cycles
 
     @property
     def pin_count(self):
@@ -302,6 +461,16 @@ class Peripheral(wiring.Component):
         :class:`int`
         """
         return self._input_stages
+
+    @property
+    def observe_cycles(self):
+        """Configured observation window, in synchronization clock cycles.
+
+        Returns
+        -------
+        :class:`int`
+        """
+        return self._observe_cycles
 
     def elaborate(self, platform):
         m = Module()
@@ -347,4 +516,72 @@ class Peripheral(wiring.Component):
                     ]
                     m.d.comb += self.alt_mode[n].eq(1)
 
+            self._elaborate_observation(m, n, pin, pin_i_sync)
+
         return m
+
+    def _elaborate_observation(self, m, index, pin, synchronized_input):
+        """Build the generation-aware observation logic for one pin.
+
+        The eligibility and driven value are taken from the final pin waveform produced by the
+        mode logic, not from the Mode or Output registers alone. Thus an input/alternate mode or
+        an open-drain release immediately removes the pin from observation, while an open-drain
+        pull-down is judged as driving ``0``.
+
+        A change of either output enable or driven value starts a new generation. The timer is
+        reset on that change, and a result is accepted only after ``observe_cycles``. Since the
+        configured window is longer than the input synchronizer delay, a delayed sample matching
+        the previous generation cannot confirm the current one.
+        """
+        active = Signal(name=f"pin_{index}_observe_active")
+        driven_value = Signal(name=f"pin_{index}_observe_driven_value")
+        m.d.comb += [
+            active.eq(pin.oe),
+            driven_value.eq(pin.o),
+        ]
+
+        previous_active = Signal(init=0, name=f"pin_{index}_observe_previous_active")
+        previous_value = Signal(init=0, name=f"pin_{index}_observe_previous_value")
+        generation_changed = Signal(name=f"pin_{index}_observe_generation_changed")
+        m.d.comb += generation_changed.eq(
+            (active != previous_active) | (driven_value != previous_value)
+        )
+        m.d.sync += [
+            previous_active.eq(active),
+            previous_value.eq(driven_value),
+        ]
+
+        deadline = self._observe_cycles
+        elapsed = Signal(range(deadline + 1), name=f"pin_{index}_observe_elapsed")
+        with m.If(generation_changed | ~active):
+            m.d.sync += elapsed.eq(0)
+        with m.Elif(elapsed < deadline):
+            m.d.sync += elapsed.eq(elapsed + 1)
+
+        window_elapsed = Signal(name=f"pin_{index}_observe_window_elapsed")
+        m.d.comb += window_elapsed.eq(
+            active & ~generation_changed & (elapsed == deadline)
+        )
+
+        matches = Signal(name=f"pin_{index}_observe_matches")
+        m.d.comb += matches.eq(synchronized_input == driven_value)
+
+        live_conflict = Signal(name=f"pin_{index}_observe_conflict_now")
+        m.d.comb += live_conflict.eq(window_elapsed & ~matches)
+
+        previous_conflict = Signal(init=0, name=f"pin_{index}_observe_previous_conflict")
+        m.d.sync += previous_conflict.eq(live_conflict)
+        conflict_onset = Signal(name=f"pin_{index}_observe_conflict_onset")
+        m.d.comb += conflict_onset.eq(live_conflict & ~previous_conflict)
+        m.d.comb += self._conflict.f.pin[index].set.eq(conflict_onset)
+
+        status = Mux(
+            ~active,
+            DriveStatus.RELEASED,
+            Mux(
+                ~window_elapsed,
+                DriveStatus.PENDING,
+                Mux(matches, DriveStatus.CONFIRMED, DriveStatus.CONFLICT),
+            ),
+        )
+        m.d.comb += self._status.f.pin[index].r_data.eq(status)

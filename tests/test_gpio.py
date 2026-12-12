@@ -12,11 +12,14 @@ class PeripheralTestCase(unittest.TestCase):
         dut_1 = gpio.Peripheral(pin_count=4, addr_width=2, data_width=8)
         self.assertEqual(dut_1.pin_count, 4)
         self.assertEqual(dut_1.input_stages, 2)
-        self.assertEqual(dut_1.bus.addr_width, 2)
+        self.assertEqual(dut_1.observe_cycles, 4)
+        # The two observation registers need two more words; the requested width is a minimum.
+        self.assertEqual(dut_1.bus.addr_width, 3)
         self.assertEqual(dut_1.bus.data_width, 8)
         dut_2 = gpio.Peripheral(pin_count=1, addr_width=8, data_width=16, input_stages=3)
         self.assertEqual(dut_2.pin_count, 1)
         self.assertEqual(dut_2.input_stages, 3)
+        self.assertEqual(dut_2.observe_cycles, 5)
         self.assertEqual(dut_2.bus.addr_width, 8)
         self.assertEqual(dut_2.bus.data_width, 16)
 
