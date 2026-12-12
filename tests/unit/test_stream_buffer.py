@@ -216,6 +216,32 @@ def test_result_buffer_overflow_is_an_error():
     run_sim(dut, tb)
 
 
+def test_result_buffer_holds_a_row_until_out_ready():
+    """A stopped read keeps the same row (and its source columns) at the output."""
+    lanes = 2
+    dut = ResultBuffers(lanes, lanes, 32, flow_control=True)
+    expected = pack((3, 4), 32)
+
+    async def tb(ctx):
+        for j, value in enumerate((3, 4)):
+            ctx.set(getattr(dut, f"in_{j}"), value)
+            ctx.set(getattr(dut, f"in_valid_{j}"), 1)
+        await ctx.tick()
+        for j in range(lanes):
+            ctx.set(getattr(dut, f"in_valid_{j}"), 0)
+
+        assert ctx.get(dut.out_valid) and ctx.get(dut.out_data) == expected
+        await ctx.tick().repeat(2)  # no acknowledgement: the row stays put
+        assert ctx.get(dut.out_valid) and ctx.get(dut.out_data) == expected
+        assert ctx.get(dut.busy)
+
+        ctx.set(dut.out_ready, 1)
+        await ctx.tick()
+        assert not ctx.get(dut.out_valid) and not ctx.get(dut.busy)
+
+    run_sim(dut, tb)
+
+
 def test_verilog():
     skip_without_yosys()
     from amaranth.back import verilog

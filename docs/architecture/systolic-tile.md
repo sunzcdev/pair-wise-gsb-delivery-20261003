@@ -54,6 +54,10 @@ address, with no AXI burst crossing a 4 KB boundary.
 The **Streamer** turns L2 tiles into element streams through L1. As each producing COMPUTE
 starts, it describes the result tile to the **result path**. The result path holds L1's result
 buffers, turns the fabric's result columns back into rows, and writes them into the Combiner.
+Each descriptor is pinned to the north or south side that was active when it was accepted, with
+its own row progress. A mode switch therefore leaves older rows on their original side, and a
+side with no row yet does not hold up the other side's descriptor. In a dual-mode tile the two
+result buffers share the Combiner write port through a row-ready handshake.
 
 Each process runs its own program, an in-order queue of its commands. The tile takes them as
 one stream, and `cmd_type` names the process (0: a LOAD, 1: a STORE, 2: an EXECUTE).

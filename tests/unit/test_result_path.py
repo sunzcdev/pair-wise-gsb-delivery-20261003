@@ -32,6 +32,17 @@ def row(ctx, dut, values, valid=1):
         ctx.set(getattr(dut, f"array_out_c_valid_{j}"), valid)
 
 
+def south_row(ctx, dut, values, valid=1):
+    for j, v in enumerate(values):
+        ctx.set(getattr(dut, f"array_out_psum_{j}"), v)
+        ctx.set(getattr(dut, f"array_out_psum_valid_{j}"), valid)
+
+
+def cells(value):
+    """A row's signed 32-bit cells, as the Combiner write port carries them."""
+    return tuple((value >> (32 * j)) & 0xFFFFFFFF for j in range(C))
+
+
 def test_a_tile_s_rows_go_to_its_combiner_rows_and_then_its_result():
     dut = make()
     writes, results, held = [], [], []
@@ -147,3 +158,187 @@ def test_the_stationary_side_takes_the_partial_sums():
 
     run_sim(dut, tb, processes=[monitor])
     assert writes == [8]
+
+
+def test_a_descriptor_keeps_its_side_across_a_mode_switch():
+    """The old north descriptor does not take the south tile's row."""
+    dut = make(Dataflow.OUTPUT_STATIONARY | Dataflow.B_STATIONARY)
+    writes, results = [], []
+
+    async def monitor(ctx):
+        async for _, _, req, addr, data, res, rid in ctx.tick().sample(
+            dut.combiner_write_req, dut.combiner_write_addr, dut.combiner_write_data,
+            dut.result, dut.result_id,
+        ):  # fmt: skip
+            if req:
+                writes.append((addr, cells(data)))
+            if res:
+                results.append(rid)
+
+    async def tb(ctx):
+        ctx.set(dut.stationary, 0)
+        describe(ctx, dut, rd=40, rows=1, ident=7)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+
+        ctx.set(dut.stationary, 1)
+        describe(ctx, dut, rd=80, rows=1, ident=8)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+
+        south_row(ctx, dut, (200, 201))
+        await ctx.tick()
+        south_row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(2)
+        assert (40, (10, 11)) not in writes
+
+        row(ctx, dut, (10, 11))
+        await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert not ctx.get(dut.busy) and not ctx.get(dut.error)
+
+    run_sim(dut, tb, processes=[monitor])
+    assert writes == [(80, (200, 201)), (40, (10, 11))]
+    assert results == [8, 7]  # the south tile finishes while the north one waits
+
+
+def test_both_sides_can_emit_rows_in_the_same_clock():
+    """One Combiner port serializes same-clock rows, each to its own descriptor."""
+    dut = make(Dataflow.OUTPUT_STATIONARY | Dataflow.B_STATIONARY)
+    writes = []
+
+    async def monitor(ctx):
+        async for _, _, req, addr, data in ctx.tick().sample(
+            dut.combiner_write_req, dut.combiner_write_addr, dut.combiner_write_data
+        ):
+            if req:
+                writes.append((addr, cells(data)))
+
+    async def tb(ctx):
+        ctx.set(dut.stationary, 0)
+        describe(ctx, dut, rd=40, rows=1, ident=1)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+        ctx.set(dut.stationary, 1)
+        describe(ctx, dut, rd=80, rows=1, ident=2)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+
+        row(ctx, dut, (10, 11))
+        south_row(ctx, dut, (20, 21))
+        await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        south_row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert not ctx.get(dut.busy) and not ctx.get(dut.error)
+
+    run_sim(dut, tb, processes=[monitor])
+    assert writes == [(40, (10, 11)), (80, (20, 21))]
+
+
+def test_a_waiting_side_does_not_block_the_other_sides_descriptor():
+    dut = make(Dataflow.OUTPUT_STATIONARY | Dataflow.B_STATIONARY)
+    results = []
+
+    async def monitor(ctx):
+        async for _, _, res, rid in ctx.tick().sample(dut.result, dut.result_id):
+            if res:
+                results.append(rid)
+
+    async def tb(ctx):
+        ctx.set(dut.stationary, 0)
+        describe(ctx, dut, rd=40, rows=2, ident=7)  # still has no rows
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+        ctx.set(dut.stationary, 1)
+        describe(ctx, dut, rd=80, rows=1, ident=8)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+
+        south_row(ctx, dut, (9, 9))
+        await ctx.tick()
+        south_row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert results == [8]
+        assert ctx.get(dut.busy)  # the north descriptor is still outstanding
+
+        for values in ((1, 2), (3, 4)):
+            row(ctx, dut, values)
+            await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert not ctx.get(dut.busy)
+
+    run_sim(dut, tb, processes=[monitor])
+    assert results == [8, 7]
+
+
+def test_same_side_tiles_keep_their_order():
+    dut = make()
+    writes, results = [], []
+
+    async def monitor(ctx):
+        async for _, _, req, addr, res, rid in ctx.tick().sample(
+            dut.combiner_write_req, dut.combiner_write_addr, dut.result, dut.result_id
+        ):
+            if req:
+                writes.append(addr)
+            if res:
+                results.append(rid)
+
+    async def tb(ctx):
+        for rd, ident in ((40, 1), (80, 2)):
+            describe(ctx, dut, rd=rd, rows=1, ident=ident)
+            await ctx.tick()
+            ctx.set(dut.tile_valid, 0)
+        for values in ((1, 2), (3, 4)):
+            row(ctx, dut, values)
+            await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert not ctx.get(dut.busy)
+
+    run_sim(dut, tb, processes=[monitor])
+    assert writes == [40, 80]
+    assert results == [1, 2]
+
+
+def test_a_late_row_is_reported_and_does_not_seed_the_next_tile():
+    dut = make(Dataflow.OUTPUT_STATIONARY | Dataflow.B_STATIONARY)
+    writes = []
+
+    async def monitor(ctx):
+        async for _, _, req, addr, data in ctx.tick().sample(
+            dut.combiner_write_req, dut.combiner_write_addr, dut.combiner_write_data
+        ):
+            if req:
+                writes.append((addr, cells(data)))
+
+    async def tb(ctx):
+        ctx.set(dut.stationary, 0)
+        describe(ctx, dut, rd=40, rows=1, ident=1)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+        row(ctx, dut, (10, 11))
+        await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+
+        row(ctx, dut, (99, 99))  # no descriptor: this is late
+        await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(2)
+        assert ctx.get(dut.error_kind) == L1Error.RESULT_WITHOUT_COMMAND
+
+        describe(ctx, dut, rd=80, rows=1, ident=2)
+        await ctx.tick()
+        ctx.set(dut.tile_valid, 0)
+        row(ctx, dut, (20, 21))
+        await ctx.tick()
+        row(ctx, dut, (0, 0), valid=0)
+        await ctx.tick().repeat(3)
+        assert not ctx.get(dut.busy)
+
+    run_sim(dut, tb, processes=[monitor])
+    assert writes == [(40, (10, 11)), (80, (20, 21))]

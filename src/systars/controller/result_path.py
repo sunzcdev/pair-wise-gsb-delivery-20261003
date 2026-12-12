@@ -10,27 +10,33 @@ leg, which writes only in the clocks this process leaves free.
 - The **north** result buffers (output-stationary) take the C tile the fabric sends
   north at the end of a reduction; the **south** ones (weight- and input-stationary)
   take the partial sums leaving the bottom row. Each turns its columns back into
-  row-major rows (``memory/stream_buffer.py``). ``stationary`` picks the side.
+  row-major rows (``memory/stream_buffer.py``). A descriptor's side is the fabric
+  mode at the clock it was accepted; a later mode change does not move it.
 - A **result tile** is described by the Streamer when it starts the COMPUTE that
   produces it (``tile_*``): its Combiner rows (``rd``, ``rows``), merge or overwrite
   (``accumulate``), the epilogue code, and the command's ID and ``cmd_sync``. The
-  descriptors wait in an in-order queue (the Streamer starts a producing command only
-  when the queue has room, ``tile_ready``), and the rows that arrive fill the oldest.
+  descriptors wait in one in-order queue per side (the Streamer starts a producing
+  command only when its side has room, ``tile_ready``), and the rows that arrive fill
+  the oldest descriptor of their own side. Each side keeps its own row progress, so a
+  side with no rows yet does not block the other.
 
 **The process:**
 
-- *Inputs:* the result tiles' descriptors, in order; the fabric's result rows, through
-  the L1 result buffers. Its Combiner slot was taken by the Streamer's ``ACQUIRE`` as the
-  COMPUTE started.
-- *Fires* on every result row as it leaves an L1 result buffer: the row is written into
-  the Combiner at once. Results never wait (the fabric has no flow control), so a row
-  with no descriptor is an error (``RESULT_WITHOUT_COMMAND``).
+- *Inputs:* the result tiles' descriptors, in order per side; the fabric's result rows,
+  through the L1 result buffers. Its Combiner slot was taken by the Streamer's
+  ``ACQUIRE`` as the COMPUTE started.
+- *Fires* on every result row as it leaves an L1 result buffer. With both sides built,
+  the buffers hold a row until it wins the shared Combiner write port; the older
+  accepted descriptor goes first. A row with no descriptor for its side is an error
+  (``RESULT_WITHOUT_COMMAND``) and is dropped so it cannot corrupt a later tile.
 - *Outputs:* the rows in the Combiner; once a tile's last row is in, the ``result``
   event (``result_id``, ``result_sync``), on which ``SystolicTop`` emits the Combiner
   slot's tile-ready token (``SIGNAL``) to the BlockMover's outbound leg. A tile of an
   untracked command (``hold``) also completes that command then (``held``).
 - *Credits returned:* none (the L1 result buffers have no credits: the schedule keeps
-  them from overflowing, and an overflow is an error).
+  them from overflowing, and an overflow is an error). In a dual-mode configuration
+  the row handshake stops a result buffer's read while the other side owns the write
+  port, keeping its data and descriptor together.
 
 ``error`` (sticky) and ``error_kind`` (``L1Error``, from the clock ``error`` rises): a
 row without a descriptor, two OS results meeting on a north link
@@ -124,10 +130,19 @@ class ResultPath(Component):
         super().__init__(ports)  # type: ignore[arg-type]
 
         # L1's result buffers, built here so kpu_gen.trace's probes reach them (None: the
-        # dataflow lacks the side)
+        # dataflow lacks the side). With both sides, a row waits for the shared write port.
         C = cols
-        self.north = ResultBuffers(C, C + 1, config.acc_bits) if self.supports_os else None
-        self.south = ResultBuffers(C, C + 1, config.acc_bits) if self.supports_stationary else None
+        flow_control = self.supports_os and self.supports_stationary
+        self.north = (
+            ResultBuffers(C, C + 1, config.acc_bits, flow_control=flow_control)
+            if self.supports_os
+            else None
+        )
+        self.south = (
+            ResultBuffers(C, C + 1, config.acc_bits, flow_control=flow_control)
+            if self.supports_stationary
+            else None
+        )
 
     def elaborate(self, _platform):
         m = Module()
@@ -136,39 +151,86 @@ class ResultPath(Component):
         north, south = self.north, self.south
         if north is not None:
             m.submodules.north_results = north
+        if south is not None:
+            m.submodules.south_results = south
+
+        # Result tiles in flight: one in-order queue and row counter per side. A
+        # descriptor is pinned to the side active when it is accepted. Deep enough for
+        # every tile of a side in flight: a command's last row is written about
+        # D + R + C + KB clocks after it starts, and streams start R or more apart.
+        width = sum(Signal(shape).shape().width for _, shape in self.layout)
+        depth = 2 + -(-(cfg.spad_read_delay + 6 + R + C + KB) // R)
+        order_bits = 32  # acceptance time, for the shared write port's arbitration
+
+        def make_channel(name):
+            m.submodules[f"{name}_descriptors"] = q = SyncFIFO(
+                width=width + order_bits, depth=max(4, depth)
+            )
+            tile, offset = {}, 0
+            for field, shape in self.layout:
+                w = Signal(shape).shape().width
+                tile[field] = q.r_data[offset : offset + w]
+                offset += w
+            return {
+                "name": name,
+                "q": q,
+                "tile": tile,
+                "order": q.r_data[width : width + order_bits],
+                "row_count": Signal(range(KB + R + 1), name=f"{name}_row_count"),
+            }
+
+        channels = []
+        if north is not None:
+            channels.append(make_channel("north"))
+        if south is not None:
+            channels.append(make_channel("south"))
+        north_ch = channels[0] if north is not None else None
+        if south is not None:
+            south_ch = channels[1] if north is not None else channels[0]
+        else:
+            south_ch = None
+
+        epoch = Signal(order_bits)
+        m.d.sync += epoch.eq(epoch + 1)
+        descriptor = Cat(*(getattr(self, f"tile_{name}") for name, _ in self.layout))
+
+        def connect(channel, enable):
+            m.d.comb += [
+                channel["q"].w_en.eq(self.tile_valid & enable),
+                channel["q"].w_data.eq(Cat(descriptor, epoch)),
+            ]
+
+        if north_ch is not None and south_ch is not None:
+            connect(north_ch, ~self.stationary)
+            connect(south_ch, self.stationary)
+            m.d.comb += self.tile_ready.eq(
+                Mux(self.stationary, south_ch["q"].w_rdy, north_ch["q"].w_rdy)
+            )
+        else:
+            connect(channels[0], 1)
+            m.d.comb += self.tile_ready.eq(channels[0]["q"].w_rdy)
+
+        # A side still admits results while its descriptor is in flight, even after a
+        # mode switch. The inactive side's stale fabric outputs are ignored when it has
+        # no descriptor to receive them.
+        if north is not None:
+            north_en = north_ch["q"].r_rdy | ~self.stationary if south is not None else 1
             for j in range(C):
                 m.d.comb += [
                     getattr(north, f"in_{j}").eq(getattr(self, f"array_out_c_{j}")),
                     getattr(north, f"in_valid_{j}").eq(
-                        ~self.stationary & getattr(self, f"array_out_c_valid_{j}")
+                        north_en & getattr(self, f"array_out_c_valid_{j}")
                     ),
                 ]
         if south is not None:
-            m.submodules.south_results = south
+            south_en = south_ch["q"].r_rdy | self.stationary if north is not None else 1
             for j in range(C):
                 m.d.comb += [
                     getattr(south, f"in_{j}").eq(getattr(self, f"array_out_psum_{j}")),
                     getattr(south, f"in_valid_{j}").eq(
-                        self.stationary & getattr(self, f"array_out_psum_valid_{j}")
+                        south_en & getattr(self, f"array_out_psum_valid_{j}")
                     ),
                 ]
-
-        # Result tiles in flight: where their rows go. Deep enough for every tile in
-        # flight: a command's last row is written about D + R + C + KB clocks after it
-        # starts, and streams start R or more apart
-        width = sum(Signal(shape).shape().width for _, shape in self.layout)
-        depth = 2 + -(-(cfg.spad_read_delay + 6 + R + C + KB) // R)
-        m.submodules.results = res_q = SyncFIFO(width=width, depth=max(4, depth))
-        m.d.comb += [
-            res_q.w_en.eq(self.tile_valid),
-            res_q.w_data.eq(Cat(*(getattr(self, f"tile_{name}") for name, _ in self.layout))),
-            self.tile_ready.eq(res_q.w_rdy),
-        ]
-        tile, offset = {}, 0
-        for name, shape in self.layout:
-            w = Signal(shape).shape().width
-            tile[name] = res_q.r_data[offset : offset + w]
-            offset += w
 
         error = Signal()
         local_kind = Signal(4)  # the first of this process's own errors
@@ -178,32 +240,46 @@ class ResultPath(Component):
             with m.If(~error):
                 m.d.sync += local_kind.eq(k)
 
-        # The rows: L1 result buffers -> Combiner rows
-        row_count = Signal(range(KB + R + 1))
-        row_valid = Signal()
-        row_data = Signal(cfg.combiner_width)
-        if north is not None and south is not None:
+        # The rows: each side's L1 result buffer -> its oldest descriptor -> the shared
+        # Combiner write port. The older accepted descriptor wins when both have a row.
+        def row_of(channel):
+            return north if channel is north_ch else south
+
+        def eligible(channel):
+            return row_of(channel).out_valid & channel["q"].r_rdy
+
+        write = {}
+        if len(channels) == 2:
+            north_older = Signal()
+            m.d.comb += north_older.eq(
+                (epoch - north_ch["order"]) >= (epoch - south_ch["order"])
+            )
+            write[north_ch["name"]] = Signal()
+            write[south_ch["name"]] = Signal()
             m.d.comb += [
-                row_valid.eq(Mux(self.stationary, south.out_valid, north.out_valid)),
-                row_data.eq(Mux(self.stationary, south.out_data, north.out_data)),
+                write["north"].eq(eligible(north_ch) & (~eligible(south_ch) | north_older)),
+                write["south"].eq(eligible(south_ch) & ~write["north"]),
             ]
         else:
-            rb = north if north is not None else south
-            m.d.comb += [row_valid.eq(rb.out_valid), row_data.eq(rb.out_data)]
+            channel = channels[0]
+            write[channel["name"]] = Signal()
+            m.d.comb += write[channel["name"]].eq(eligible(channel))
 
-        with m.If(row_valid):
-            with m.If(res_q.r_rdy):
+        for channel in channels:
+            name, q, rb = channel["name"], channel["q"], row_of(channel)
+            tile, row_count = channel["tile"], channel["row_count"]
+            with m.If(write[name]):
                 m.d.comb += [
                     self.combiner_write_req.eq(1),
                     self.combiner_write_addr.eq(tile["rd"] + row_count),
-                    self.combiner_write_data.eq(row_data),
+                    self.combiner_write_data.eq(rb.out_data),
                     self.combiner_accumulate.eq(tile["accumulate"]),
                     self.combiner_write_epilogue.eq(tile["epilogue"]),
                 ]
                 with m.If(row_count == tile["rows"] - 1):
                     m.d.sync += row_count.eq(0)
                     m.d.comb += [
-                        res_q.r_en.eq(1),
+                        q.r_en.eq(1),
                         self.result.eq(1),
                         self.result_id.eq(tile["id"]),
                         self.result_sync.eq(tile["sync"]),
@@ -213,17 +289,26 @@ class ResultPath(Component):
                     ]
                 with m.Else():
                     m.d.sync += row_count.eq(row_count + 1)
-            with m.Else():
+
+            # A row with no descriptor is consumed and reported. It cannot start the
+            # next tile, even when that tile is already queued behind it.
+            with m.If(rb.out_valid & ~q.r_rdy):
                 fault(L1Error.RESULT_WITHOUT_COMMAND)
+
+            # In a dual configuration, hold the row until it owns the write port.
+            if getattr(rb, "flow_control", False):
+                m.d.comb += rb.out_ready.eq(write[name] | (rb.out_valid & ~q.r_rdy))
 
         with m.If(self.array_out_collision):
             fault(L1Error.NORTH_COLLISION)
 
-        busy = res_q.r_rdy
-        for rb in (north, south):
-            if rb is not None:
-                busy = busy | rb.busy
-        m.d.comb += self.busy.eq(busy)
+        # A descriptor is pending from the clock after its acceptance until its last
+        # row is written; a result buffer is active while it really holds rows.
+        busy = []
+        for channel in channels:
+            q = channel["q"]
+            busy.extend((q.r_rdy, row_of(channel).busy))
+        m.d.comb += self.busy.eq(Cat(*busy).any())
 
         # This process's own errors, then each result buffer's: the first to rise names
         # the kind

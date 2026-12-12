@@ -120,18 +120,25 @@ class ResultBuffers(Component):
         in_j, in_valid_j: A result from column ``j`` this clock
         out_valid, out_data: A row of results (every buffer's oldest), this clock
         credit_j: Buffer ``j`` has room for a result
+        out_ready: With ``flow_control``, take the emitted row this clock (the row stays
+            at ``out_data`` until then)
         busy: Some buffer holds results
         error: Sticky: a result arrived at a full buffer
     """
 
-    def __init__(self, lanes: int, depth: int, element_bits: int):
+    def __init__(
+        self, lanes: int, depth: int, element_bits: int, *, flow_control: bool = False
+    ):
         self.lanes, self.depth, self.element_bits = lanes, depth, element_bits
+        self.flow_control = flow_control
         ports = {
             "out_valid": Out(1),
             "out_data": Out(lanes * element_bits),
             "busy": Out(1),
             "error": Out(1),
         }
+        if flow_control:
+            ports["out_ready"] = In(1)
         for j in range(lanes):
             ports[f"in_{j}"] = In(signed(element_bits))
             ports[f"in_valid_{j}"] = In(1)
@@ -151,10 +158,11 @@ class ResultBuffers(Component):
 
         for j, fifo in enumerate(fifos):
             m.submodules[f"column_{j}"] = fifo
+            read = row_ready if not self.flow_control else row_ready & self.out_ready
             m.d.comb += [
                 fifo.w_data.eq(getattr(self, f"in_{j}")),
                 fifo.w_en.eq(getattr(self, f"in_valid_{j}")),
-                fifo.r_en.eq(row_ready),
+                fifo.r_en.eq(read),
                 getattr(self, f"credit_{j}").eq(fifo.w_rdy),
             ]
             with m.If(getattr(self, f"in_valid_{j}") & ~fifo.w_rdy):
