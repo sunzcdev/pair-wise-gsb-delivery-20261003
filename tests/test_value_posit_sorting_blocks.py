@@ -60,6 +60,87 @@ def _run_comb(dut, testbench, vcd_name="test_comb.vcd"):
         sim.run()
 
 
+def _posit_decode_fields(bits, n, es):
+    """Decode a posit encoding.
+
+    Returns (kind, sign, e, frac, fw_frac) where kind is "zero", "nar" or
+    "normal"; for normals the value is
+    (-1)**sign * 2**e * (1 + frac / 2**fw_frac).
+    """
+    fw_frac = max(n - es, 1)
+    if bits == 0:
+        return ("zero", 0, 0, 0, fw_frac)
+    if bits == (1 << (n - 1)):
+        return ("nar", 0, 0, 0, fw_frac)
+    sign = (bits >> (n - 1)) & 1
+    if sign:
+        bits = ((1 << n) - bits) & ((1 << n) - 1)
+    regime_bit = (bits >> (n - 2)) & 1
+    run = 0
+    for i in range(n - 2, -1, -1):
+        if (bits >> i) & 1 == regime_bit:
+            run += 1
+        else:
+            break
+    k = run - 1 if regime_bit else -run
+    payload = (bits << (run + 2)) & ((1 << n) - 1)
+    exp = (payload >> (n - es)) if es > 0 else 0
+    frac = payload & ((1 << fw_frac) - 1)
+    e = (k << es) + exp
+    return ("normal", sign, e, frac, fw_frac)
+
+
+def _ref_posit2fp(bits, pfmt, ffmt):
+    """Reference posit -> FloPoCo FP conversion (round-to-nearest-even).
+
+    Overflow saturates to the infinity class, underflow flushes to a
+    signed zero; zero and NaR keep their own exception classes.
+    """
+    kind, sign, e, frac, fw_frac = _posit_decode_fields(bits, pfmt.n, pfmt.es)
+    we, wf = ffmt.we, ffmt.wf
+    bias = ffmt.bias
+    if kind == "zero":
+        return 0
+    if kind == "nar":
+        return 0b11 << (1 + we + wf)
+    shift = fw_frac - wf
+    if shift > 0:
+        keep = frac >> shift
+        round_bit = (frac >> (shift - 1)) & 1
+        sticky = 1 if (frac & ((1 << (shift - 1)) - 1)) else 0
+        if round_bit and (sticky or (keep & 1)):
+            keep += 1
+        if keep >> wf:
+            keep = 0
+            e += 1
+    else:
+        keep = frac << (-shift)
+    eb = e + bias
+    if eb < 1:
+        return sign << (we + wf)  # underflow: signed zero
+    if eb > 2 * bias:
+        return (0b10 << (1 + we + wf)) | (sign << (we + wf))  # overflow: inf
+    return (0b01 << (1 + we + wf)) | (sign << (we + wf)) | (eb << wf) | keep
+
+
+def _stream_posit2fp(dut, codes, vcd_name):
+    """Stream *codes* through Posit2FP, one per cycle; return per-code outputs."""
+    outputs = []
+
+    async def bench(ctx):
+        for c in codes:
+            ctx.set(dut.posit_in, c)
+            await ctx.tick()
+            outputs.append(ctx.get(dut.fp_out))
+        for _ in range(dut.latency + 2):
+            await ctx.tick()
+            outputs.append(ctx.get(dut.fp_out))
+
+    _run(dut, bench, vcd_name)
+    lat = dut.latency
+    return outputs[lat - 1:lat - 1 + len(codes)]
+
+
 # ===================================================================
 # 1. PositFormat  (pure Python, no simulation needed)
 # ===================================================================
@@ -216,6 +297,163 @@ class TestPosit2FP:
             assert exc == 0b01, f"Expected normal, got {exc:#04b}"
 
         _run(dut, bench, "test_posit2fp_positive.vcd")
+
+    def test_exhaustive_8bit_es(self):
+        """All 256 codes of posit(8, es) match the reference for es in {0,1,2}."""
+        fpfmt = FPFormat(we=5, wf=10)
+        for es in (0, 1, 2):
+            pfmt = PositFormat(n=8, es=es)
+            dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+            codes = list(range(1 << pfmt.n))
+            got = _stream_posit2fp(dut, codes, f"test_posit2fp_exh_es{es}.vcd")
+            want = [_ref_posit2fp(c, pfmt, fpfmt) for c in codes]
+            assert got == want, (
+                f"es={es}: "
+                + ", ".join(
+                    f"code={c:#04x} got={g:#x} want={w:#x}"
+                    for c, g, w in zip(codes, got, want) if g != w
+                )[:400]
+            )
+
+    def test_minpos_neighbors_distinguishable(self):
+        """posit(8,1) minpos and its neighbours map to distinct, ordered values."""
+        pfmt = PositFormat(n=8, es=1)
+        fpfmt = FPFormat(we=5, wf=10)
+        dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+        codes = list(range(1, 8))  # minpos .. minpos+6
+        got = _stream_posit2fp(dut, codes, "test_posit2fp_minpos.vcd")
+        exps = [(g >> fpfmt.wf) & ((1 << fpfmt.we) - 1) for g in got]
+        mants = [g & ((1 << fpfmt.wf) - 1) for g in got]
+        # All normal, all distinct, and (exp, mant) strictly increasing.
+        for g in got:
+            exc = (g >> (1 + fpfmt.we + fpfmt.wf)) & 0b11
+            assert exc == 0b01, f"Expected normal, got exc={exc:#04b}"
+        keys = list(zip(exps, mants))
+        assert len(set(keys)) == len(keys), f"Duplicate results: {keys}"
+        assert keys == sorted(keys), f"Not monotonic: {keys}"
+
+    def test_extremes_two_target_widths(self):
+        """posit(8,1) minpos/maxpos give definite results in half and single."""
+        pfmt = PositFormat(n=8, es=1)
+        minpos_code, maxpos_code = 0x01, 0x7F
+        for fpfmt in (FPFormat(we=5, wf=10), FPFormat(we=8, wf=23)):
+            dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+            got = _stream_posit2fp(
+                dut, [minpos_code, maxpos_code], "test_posit2fp_extremes.vcd"
+            )
+            bias = fpfmt.bias
+            # minpos = 4^-6 = 2^-12, maxpos = 4^6 = 2^12: both in range here.
+            assert got[0] == (0b01 << (1 + fpfmt.we + fpfmt.wf)) | ((bias - 12) << fpfmt.wf)
+            assert got[1] == (0b01 << (1 + fpfmt.we + fpfmt.wf)) | ((bias + 12) << fpfmt.wf)
+
+    def test_out_of_range_independent_result(self):
+        """posit(16,1) extremes: half underflows to zero / overflows to inf."""
+        pfmt = PositFormat(n=16, es=1)
+        fpfmt = FPFormat(we=5, wf=10)
+        dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+        minpos, maxpos = 0x0001, 0x7FFF
+        neg_minpos = ((1 << 16) - minpos) & 0xFFFF
+        neg_maxpos = ((1 << 16) - maxpos) & 0xFFFF
+        codes = [minpos, maxpos, neg_minpos, neg_maxpos]
+        got = _stream_posit2fp(dut, codes, "test_posit2fp_out_of_range.vcd")
+        sgn_bit = 1 << (fpfmt.we + fpfmt.wf)
+        assert got[0] == 0, f"minpos should flush to +zero, got {got[0]:#x}"
+        assert got[1] == (0b10 << (1 + fpfmt.we + fpfmt.wf)), \
+            f"maxpos should saturate to +inf, got {got[1]:#x}"
+        assert got[2] == sgn_bit, f"-minpos should flush to -zero, got {got[2]:#x}"
+        assert got[3] == (0b10 << (1 + fpfmt.we + fpfmt.wf)) | sgn_bit, \
+            f"-maxpos should saturate to -inf, got {got[3]:#x}"
+
+    def test_wide_source_sampled(self):
+        """posit(16,1) -> half/single: sampled codes match the reference."""
+        import random
+
+        pfmt = PositFormat(n=16, es=1)
+        boundary = [
+            0x0000, 0x8000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0008,
+            0x3FFF, 0x4000, 0x4001, 0x5FFF, 0x6000, 0x7FFE, 0x7FFF,
+            0x8001, 0xFFFF, 0xC000, 0xBFFF,
+        ]
+        rng = random.Random(20261212)
+        codes = boundary + [rng.randrange(1 << 16) for _ in range(512)]
+        for fpfmt in (FPFormat(we=5, wf=10), FPFormat(we=8, wf=23)):
+            dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+            got = _stream_posit2fp(dut, codes, "test_posit2fp_wide.vcd")
+            want = [_ref_posit2fp(c, pfmt, fpfmt) for c in codes]
+            assert got == want, (
+                f"we={fpfmt.we}: "
+                + ", ".join(
+                    f"code={c:#06x} got={g:#x} want={w:#x}"
+                    for c, g, w in zip(codes, got, want) if g != w
+                )[:400]
+            )
+
+    def test_rounding_nearest_even_narrow_target(self):
+        """posit(8,1) -> we=4/wf=3: exhaustive check of the RNE rounding rule."""
+        pfmt = PositFormat(n=8, es=1)
+        fpfmt = FPFormat(we=4, wf=3)
+        dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+        codes = list(range(1 << pfmt.n))
+        got = _stream_posit2fp(dut, codes, "test_posit2fp_rne.vcd")
+        want = [_ref_posit2fp(c, pfmt, fpfmt) for c in codes]
+        assert got == want, ", ".join(
+            f"code={c:#04x} got={g:#x} want={w:#x}"
+            for c, g, w in zip(codes, got, want) if g != w
+        )[:400]
+        # Explicit round-to-nearest-even ties (frac bits below keep = 1000):
+        # 0x43 -> 1.0011 (odd keep -> up), 0x45 -> 1.0101 (even keep -> stays),
+        # 0x47 -> 1.0111 (odd -> up), 0x49 -> 1.1001 (even -> stays),
+        # 0x4F -> 1.1111 (odd -> up, mantissa overflow bumps the exponent).
+        tie_cases = {0x43: 0b010, 0x45: 0b010, 0x47: 0b100, 0x49: 0b100}
+        for code, mant in tie_cases.items():
+            g = got[codes.index(code)]
+            assert (g >> (1 + fpfmt.we + fpfmt.wf)) == 0b01
+            assert g & 0b111 == mant, f"code={code:#04x}: mant={g & 7:#05b}"
+        g = got[codes.index(0x4F)]
+        exp_field = (g >> fpfmt.wf) & ((1 << fpfmt.we) - 1)
+        assert (exp_field, g & 0b111) == (fpfmt.bias + 1, 0), (
+            f"mantissa-overflow rounding failed: {g:#x}"
+        )
+
+    def test_error_within_one_ulp(self):
+        """Every in-range posit(8,1)->half result is within 1 ulp of exact."""
+        pfmt = PositFormat(n=8, es=1)
+        fpfmt = FPFormat(we=5, wf=10)
+        dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+        codes = list(range(1 << pfmt.n))
+        got = _stream_posit2fp(dut, codes, "test_posit2fp_ulp.vcd")
+        bias = fpfmt.bias
+        for c, g in zip(codes, got):
+            kind, sign, e, frac, fw = _posit_decode_fields(c, pfmt.n, pfmt.es)
+            if kind != "normal":
+                continue
+            exc = (g >> (1 + fpfmt.we + fpfmt.wf)) & 0b11
+            if exc != 0b01:
+                continue  # out-of-range saturation is checked elsewhere
+            eb = (g >> fpfmt.wf) & ((1 << fpfmt.we) - 1)
+            mant = g & ((1 << fpfmt.wf) - 1)
+            exact = (1.0 + frac / (1 << fw)) * 2.0 ** e
+            approx = (1.0 + mant / (1 << fpfmt.wf)) * 2.0 ** (eb - bias)
+            ulp = 2.0 ** (eb - bias - fpfmt.wf)
+            assert abs(exact - approx) <= ulp, (
+                f"code={c:#04x}: |{exact} - {approx}| > 1 ulp ({ulp})"
+            )
+
+    def test_back_to_back_mixed_classes(self):
+        """Tiny/normal/huge/zero/NaR in consecutive cycles stay independent."""
+        pfmt = PositFormat(n=8, es=1)
+        fpfmt = FPFormat(we=5, wf=10)
+        dut = Posit2FP(posit_fmt=pfmt, fp_fmt=fpfmt)
+        codes = [0x01, 0x40, 0x7F, 0x00, 0x80, 0x48, 0x01, 0xC0]
+        got = _stream_posit2fp(dut, codes, "test_posit2fp_pipeline.vcd")
+        want = [_ref_posit2fp(c, pfmt, fpfmt) for c in codes]
+        assert got == want, ", ".join(
+            f"code={c:#04x} got={g:#x} want={w:#x}"
+            for c, g, w in zip(codes, got, want) if g != w
+        )
+        # Exception classes did not leak into neighbouring results.
+        excs = [(g >> (1 + fpfmt.we + fpfmt.wf)) & 0b11 for g in got]
+        assert excs == [0b01, 0b01, 0b01, 0b00, 0b11, 0b01, 0b01, 0b01]
 
 
 # ===================================================================
