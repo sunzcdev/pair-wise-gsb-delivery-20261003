@@ -75,6 +75,7 @@ you are familiar with Verilog and Python, then you are mostly familiar with this
   - [Nets construction by annotations](#nets-construction-by-annotations)
   - [Bus](#bus)
   - [Interface](#interface)
+  - [Mux](#mux)
 - [Advanced example](#advanced-example)
 - [License](#license)
 
@@ -882,6 +883,56 @@ self.memIface.internal.Assign(valid=self.memValid,
                               address=self.memAddress,
                               dataWrite=self.memWData,
                               writeMask=self.memWriteMask)
+```
+
+### Mux
+
+`Mux` is a parametrizable, purely combinational multiplexer with a stable public selection
+encoding. It maps a zero-based selection value onto one of several physical input positions. The
+same selection encoding is shared by every configuration, so a narrow device and a wide device
+interpret the values they have in common identically.
+
+```python
+from gateforge.concepts import Mux
+
+def PortMux():
+    # Three nominal positions, each one bit wide, exposed as module ports.
+    Mux(3, makePorts=True)
+```
+
+The generated interface consists of a compact input array `IN`, a selector `SEL`, the selected
+data `OUT`, a validity bit `VALID`, and a three-state `STATUS`.
+
+- The selector is only as wide as required to address the *nominal* positions, yet it can still
+  represent values beyond the physical range. A selection is classified by `STATUS`:
+  - `Mux.STATUS_VALID` (`0`): an enabled, in-range position is selected; `OUT` carries its genuine
+    value, which may legitimately be zero. A real business zero is never confused with a missing
+    position.
+  - `Mux.STATUS_CLOSED` (`1`): the selection addresses a nominal position which is explicitly
+    disabled; `OUT` is an unknown level and no storage backs that position.
+  - `Mux.STATUS_INVALID` (`2`): the selection addresses a position beyond the physical range
+    (e.g. value `3` on a three-position board); `OUT` is an unknown level.
+
+  `VALID` is a convenience bit which is high only for `STATUS_VALID`.
+- A single-position device still exposes a real (one-bit) selector and its full-width physical
+  port; the bit width and physical ports do not change when other board variants are introduced.
+- `enables` allows closing individual positions. A closed position has no corresponding storage
+  (the compact input array only contains the effective elements) and is reported as
+  `STATUS_CLOSED`.
+- The logic is fully combinational, so switching between legal positions has no fixed latency and
+  the ordinary input-to-output response time is preserved. Generated resources grow with the
+  number of effective elements.
+- Each instantiation is wrapped in its own namespace. Two multiplexers sharing the same public
+  parameter names in one upper module keep independent physical positions and are given distinct
+  public names (`Mux_*`, `Mux_0_*`, ...); pass an explicit `name` to control the prefix.
+
+```python
+# Four nominal positions, position 2 explicitly closed -> three storage elements.
+Mux(4, inputSize=8, enables=[True, True, False, True], name="Front", makePorts=True)
+
+# Two independent multiplexers sharing the same public net names in one module.
+Mux(3, name="A", makePorts=True)
+Mux(3, name="B", makePorts=True)
 ```
 
 ## Advanced example

@@ -242,6 +242,33 @@ class CompileCtx:
         return self._blockStack.pop()
 
 
+    def GenerateUniqueNamespace(self, base: str) -> str:
+        """Pick a namespace name which does not conflict with names already registered under the
+        current namespace prefix.
+
+        Concepts which create a self-contained set of named nets (and optionally ports) may be
+        instantiated several times in the same upper module. Reusing the same public names would
+        either collide on the port declarations or silently merge unrelated signals. This helper
+        returns ``base`` for the first instance and ``base_<n>`` for subsequent ones, so every
+        instance keeps its own independent physical positions while the base public name remains
+        stable for the first one.
+
+        :param base: Preferred namespace name.
+        :return: Non-conflicting namespace name.
+        """
+        _CheckIdentifier(base)
+        prefix = self.namespacePrefix
+        candidate = base
+        index = 0
+        while True:
+            full = prefix + candidate + "_"
+            if not any(name.startswith(full) for name in self._nets) and \
+                    not any(name.startswith(full) for name in self._modules):
+                return candidate
+            candidate = f"{base}_{index}"
+            index += 1
+
+
     def PushNamespace(self, name: str):
         _CheckIdentifier(name)
         self._namespace.append(name)
