@@ -16,8 +16,8 @@ from .bus import Element, Signature, Multiplexer
 
 
 __all__ = [
-    "FieldPort", "Field", "FieldAction", "FieldActionMap", "FieldActionArray",
-    "Register", "Builder", "Bridge",
+    "FieldPort", "Field", "FieldAction", "FieldActionReserved", "ReservedField",
+    "Reserved", "FieldActionMap", "FieldActionArray", "Register", "Builder", "Bridge",
 ]
 
 
@@ -216,6 +216,53 @@ class FieldAction(wiring.Component):
         })
 
 
+class FieldActionReserved(FieldAction):
+    """A reserved field action.
+
+    A reserved field action occupies a range of bits in a register, but does not expose any
+    storage or side effects. Reads from it return zero, and writes to it are ignored.
+
+    Parameters
+    ----------
+    shape : :ref:`shape-like object <lang-shapelike>`
+        Shape of the reserved field.
+    """
+    def __init__(self, shape=None, *, width=None):
+        if shape is None:
+            if width is None:
+                shape = unsigned(1)
+            else:
+                shape = width
+        elif width is not None:
+            raise TypeError("Only one of 'shape' and 'width' may be provided")
+        super().__init__(shape, access="nc")
+
+    @property
+    def width(self):
+        return Shape.cast(self.port.shape).width
+
+    @property
+    def shape(self):
+        return Shape.cast(self.port.shape)
+
+    @property
+    def access(self):
+        return self.port.access
+
+    @property
+    def is_reserved(self):
+        return True
+
+    def elaborate(self, platform):
+        return Module()
+
+
+# A descriptive alias, so that sparse register descriptions can spell out the meaning of a
+# placeholder without depending on the field action naming convention.
+ReservedField = FieldActionReserved
+Reserved = FieldActionReserved
+
+
 class FieldActionMap(Mapping):
     """A mapping of field actions.
 
@@ -337,17 +384,32 @@ class FieldActionMap(Mapping):
             else:
                 yield (key,), field
 
+    def _field_widths(self):
+        for field in self._fields.values():
+            if isinstance(field, FieldAction):
+                yield field, Shape.cast(field.port.shape).width
+            else:
+                for sub_field, width in field._field_widths():
+                    yield sub_field, width
+
 
 class FieldActionArray(Sequence):
     """An array of CSR register fields.
 
     Parameters
     ----------
-    fields : :class:`list` of (:class:`Field` or :class:`dict` or :class:`list`)
+    fields : :class:`list` of (:class:`Field` or :class:`dict` or :class:`list` or ``None``)
         Register fields. Fields are instantiated according to their type:
           - a :class:`Field` is instantiated as a :class:`FieldAction` (see :meth:`Field.create`);
           - a :class:`dict` is instantiated as a :class:`FieldActionMap`;
-          - a :class:`list` is instantiated as a :class:`FieldArrayMap`.
+          - a :class:`list` is instantiated as a :class:`FieldActionArray`;
+          - ``None`` is instantiated as a :class:`FieldActionReserved` with the same width as
+            the other items in the array;
+          - a non-negative :class:`int` is instantiated as a :class:`FieldActionReserved` with
+            that width.
+    shape : :ref:`shape-like object <lang-shapelike>`
+        Shape used for reserved items. Optional; by default, it is inferred from the other items
+        in the array.
 
     Raises
     ------
@@ -357,24 +419,107 @@ class FieldActionArray(Sequence):
         If ``fields`` has an item that is neither a :class:`Field` object, a dict or a list of
         :class:`Field` objects.
     """
-    def __init__(self, fields):
+    def __init__(self, fields, shape=None, *, width=None, reserved_shape=None,
+                 reserved_width=None):
         self._fields = []
 
         if not isinstance(fields, list) or len(fields) == 0:
             raise TypeError(f"Fields must be provided as a non-empty list, not {fields!r}")
 
+        if reserved_shape is not None:
+            if shape is not None:
+                raise TypeError("Only one reserved shape may be provided")
+            shape = reserved_shape
+        if reserved_width is not None:
+            if width is not None:
+                raise TypeError("Only one reserved width may be provided")
+            width = reserved_width
+        if shape is not None and width is not None:
+            raise TypeError("Only one of 'shape' and 'width' may be provided")
+        if width is not None:
+            if not isinstance(width, int) or isinstance(width, bool) or width < 0:
+                raise TypeError(f"Reserved width must be a non-negative integer, not {width!r}")
+            reserved_width = width
+        elif shape is not None:
+            reserved_width = Shape.cast(shape).width
+        else:
+            reserved_width = None
+
+        items = []
         for item in fields:
             if isinstance(item, Field):
                 field = item.create()
+                items.append((False, field, None))
             elif isinstance(item, dict):
                 field = FieldActionMap(item)
+                items.append((False, field, None))
             elif isinstance(item, list):
                 field = FieldActionArray(item)
+                items.append((False, field, None))
+            elif isinstance(item, FieldActionReserved):
+                items.append((True, item, Shape.cast(item.port.shape).width))
+            elif item is None:
+                items.append((True, None, reserved_width))
+            elif isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                items.append((True, None, item))
+            elif (isinstance(item, tuple) and len(item) == 2 and
+                    ((item[0] is None and isinstance(item[1], int) and item[1] >= 0) or
+                     (item[1] is None and isinstance(item[0], int) and item[0] >= 0))):
+                items.append((True, None, item[0] if item[0] is not None else item[1]))
             else:
                 raise TypeError(f"{item!r} must be a Field object or a collection of Field "
                                 f"objects")
 
-            self._fields.append(field)
+        def item_width(item):
+            if isinstance(item, FieldAction):
+                return Shape.cast(item.port.shape).width
+            return sum(width for _, width in item._field_widths())
+
+        widths = [item_width(field) for reserved, field, _ in items if not reserved]
+        widths += [explicit_width for reserved, _, explicit_width in items
+                   if reserved and explicit_width is not None]
+        if reserved_width is None and widths:
+            # Arrays usually describe repeated copies of the same field collection. Use that
+            # width for holes; for heterogeneous arrays, use the closest non-reserved neighbor.
+            if all(width == widths[0] for width in widths):
+                inferred_width = widths[0]
+            else:
+                inferred_width = None
+        else:
+            inferred_width = None
+
+        for index, (reserved, field, explicit_width) in enumerate(items):
+            if reserved:
+                if explicit_width is None:
+                    if inferred_width is not None:
+                        explicit_width = inferred_width
+                    else:
+                        explicit_width = None
+                        for previous in range(index - 1, -1, -1):
+                            if not items[previous][0]:
+                                explicit_width = item_width(items[previous][1])
+                                break
+                        if explicit_width is None:
+                            for following in range(index + 1, len(items)):
+                                if not items[following][0]:
+                                    explicit_width = item_width(items[following][1])
+                                    break
+                        if explicit_width is None:
+                            explicit_width = 1
+                if field is None:
+                    from . import action
+                    field = action.ResR0W0(unsigned(explicit_width))
+                self._fields.append(field)
+            else:
+                self._fields.append(field)
+
+    def _field_widths(self):
+        for field in self._fields:
+            if isinstance(field, FieldAction):
+                yield field, Shape.cast(field.port.shape).width
+            else:
+                for sub_field, width in field._field_widths():
+                    yield sub_field, width
 
     def __getitem__(self, key):
         """Access a field by index.
@@ -469,16 +614,38 @@ class Register(wiring.Component):
         else:
             annotations = type(self).__dict__.get("__annotations__", {})
 
+        invalid = object()
+
         def filter_fields(src):
             if isinstance(src, Field):
                 return src
+            if src is None:
+                return None
             if isinstance(src, (dict, list)):
                 items = enumerate(src) if isinstance(src, list) else src.items()
                 dst   = dict()
                 for key, value in items:
-                    if new_value := filter_fields(value):
-                        dst[key] = new_value
+                    if (isinstance(src, list) and isinstance(value, int) and
+                            not isinstance(value, bool) and value >= 0):
+                        new_value = value
+                    elif (isinstance(src, list) and isinstance(value, tuple) and
+                            len(value) == 2 and
+                            ((value[0] is None and isinstance(value[1], int) and
+                              value[1] >= 0) or
+                             (value[1] is None and isinstance(value[0], int) and
+                              value[0] >= 0))):
+                        new_value = value
+                    else:
+                        new_value = filter_fields(value)
+                    if new_value is invalid:
+                        continue
+                    if new_value is None and not isinstance(src, list):
+                        continue
+                    if isinstance(new_value, (dict, list)) and len(new_value) == 0:
+                        continue
+                    dst[key] = new_value
                 return list(dst.values()) if isinstance(src, list) else dst
+            return invalid
 
         annot_fields = filter_fields(annotations)
 

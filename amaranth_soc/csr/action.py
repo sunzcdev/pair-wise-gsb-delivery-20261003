@@ -1,7 +1,7 @@
 from amaranth import *
 from amaranth.lib.wiring import In, Out
 
-from .reg import FieldAction
+from .reg import FieldAction, FieldActionReserved
 
 
 __all__ = ["R", "W", "RW", "RW1C", "RW1S", "ResRAW0", "ResRAWL", "ResR0WA", "ResR0W0"]
@@ -224,7 +224,7 @@ class RW1S(FieldAction):
         return m
 
 
-class _Reserved(FieldAction):
+class _Reserved(FieldActionReserved):
     _doc_template = """
     {description}
 
@@ -239,7 +239,7 @@ class _Reserved(FieldAction):
         Field port.
     """
     def __init__(self, shape):
-        super().__init__(shape, access="nc")
+        super().__init__(shape)
 
     def elaborate(self, platform):
         return Module()

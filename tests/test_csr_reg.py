@@ -318,6 +318,54 @@ class FieldActionArrayTestCase(unittest.TestCase):
             ((1, "b", 1), field_array[1]["b"][1]),
         ])
 
+    def test_reserved(self):
+        field_array = FieldActionArray([
+            Field(action.RW, unsigned(2)),
+            None,
+            None,
+            Field(action.RW, unsigned(2)),
+        ])
+
+        self.assertEqual(len(field_array), 4)
+        self.assertEqual(field_array[0].port.shape, unsigned(2))
+        self.assertIsInstance(field_array[1], FieldActionReserved)
+        self.assertEqual(field_array[1].port.shape, unsigned(2))
+        self.assertEqual(field_array[1].port.access, FieldPort.Access.NC)
+        self.assertIsInstance(field_array[2], FieldActionReserved)
+        self.assertEqual(field_array[2].port.shape, unsigned(2))
+        self.assertEqual(field_array[3].port.shape, unsigned(2))
+
+        self.assertEqual([path for path, _ in field_array.flatten()], [
+            (0,), (1,), (2,), (3,),
+        ])
+
+    def test_reserved_nested(self):
+        field_array = FieldActionArray([
+            None,
+            [None, Field(action.RW, unsigned(3)), None],
+            None,
+        ])
+
+        self.assertEqual(len(field_array), 3)
+        self.assertEqual(field_array[0].port.shape, unsigned(9))
+        self.assertEqual(field_array[2].port.shape, unsigned(9))
+        self.assertEqual([path for path, _ in field_array.flatten()], [
+            (0,),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2,),
+        ])
+
+    def test_reserved_widths(self):
+        field_array = FieldActionArray([
+            Field(action.RW, unsigned(4)),
+            8,
+            (None, 2),
+            Field(action.RW, unsigned(4)),
+        ])
+        self.assertEqual([field.port.shape.width for field in field_array], [4, 8, 2, 4])
+
     def test_wrong_fields(self):
         with self.assertRaisesRegex(TypeError,
                 r"Fields must be provided as a non-empty list, not 'foo'"):
@@ -480,6 +528,20 @@ class RegisterTestCase(unittest.TestCase):
         field_r_u1 = Field(action.R, unsigned(1)).create()
         self.assertTrue(_compatible_fields(reg.f.a, field_r_u1))
         self.assertEqual(reg.element.width, 1)
+
+    def test_annotations_reserved(self):
+        class FooRegister(Register, access="rw"):
+            a: [None, Field(action.RW, unsigned(4)), None]
+
+        reg = FooRegister()
+        self.assertEqual([path for path, _ in reg], [
+            ("a", 0), ("a", 1), ("a", 2),
+        ])
+        self.assertEqual(reg.element.width, 12)
+        self.assertIsInstance(reg.f.a[0], FieldActionReserved)
+        self.assertTrue(_compatible_fields(
+            reg.f.a[1], Field(action.RW, unsigned(4)).create()))
+        self.assertIsInstance(reg.f.a[2], FieldActionReserved)
 
     def test_access_mismatch(self):
         class WRegister(Register, access="w"):
