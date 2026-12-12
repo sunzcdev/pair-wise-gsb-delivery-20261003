@@ -7,6 +7,8 @@
 from migen import *
 from migen.genlib.cdc import MultiReg
 
+from litex.build.io import SDRTristate
+
 # Core <-> PHY Layouts -----------------------------------------------------------------------------
 
 """
@@ -57,13 +59,23 @@ def spi_wp_hold_x1(pads):
     use them."""
     return [getattr(pads, name).eq(1) for name in ["wp", "hold"] if hasattr(pads, name)]
 
-def spi_wp_hold_x4_mask(bus_width, flash):
+def spi_wp_hold_x1_tristate(pads, oe):
+    """Tristates holding the WP#/HOLD# pads of x1 pads high while oe is set: on a bus shared with
+    another target, they are only driven while this target is selected and stay high-impedance
+    otherwise, so the other target can use the lines."""
+    return [SDRTristate(io=getattr(pads, name), o=1, oe=oe) for name in ["wp", "hold"] if hasattr(pads, name)]
+
+def spi_wp_hold_x4_mask(bus_width, flash, oe=None):
     """Mask of the DQ lines to hold high on x4 pads: DQ2/DQ3 are WP#/HOLD# when the read and program
     commands of the module use 1 or 2 lines only (quad enable never set). 0 when the module is
-    unknown or uses DQ2/DQ3 for data."""
+    unknown or uses DQ2/DQ3 for data. With oe (bus shared with another target), the mask only
+    applies while oe is set, so DQ2/DQ3 are released when this target is not selected."""
     if (bus_width != 4) or (flash is None):
         return 0
     widths = _opcode_widths(flash.read_opcode)
     if getattr(flash, "program_opcode", None) is not None:
         widths += _opcode_widths(flash.program_opcode)
-    return 0b1100 if max(widths) <= 2 else 0
+    mask = 0b1100 if max(widths) <= 2 else 0
+    if oe is not None:
+        mask = mask & Replicate(oe, bus_width)
+    return mask

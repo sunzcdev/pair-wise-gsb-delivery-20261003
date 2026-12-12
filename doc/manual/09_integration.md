@@ -175,6 +175,15 @@ HOLD#: it does so when neither the read nor the program command of the module us
 lines. In this configuration, master commands on four lines are not possible: DQ2 and DQ3 always
 drive a high level.
 
+Both hold behaviors assume a dedicated bus. When the lines are shared with another target — a
+second memory whose DQ2 and DQ3 carry quad data, for example — a permanent high level on them
+would collide with the driver of the other target. Pass `shared=True` to the PHY (an extra
+keyword of `add_spi_flash`, or `--shared` of `litespi_gen`): WP#/HOLD# of x1 pads and the
+DQ2/DQ3 hold of x4 pads are then driven only while the chip select of the target is asserted,
+and return to high-impedance when it is released, so the other target never sees a residual
+active output. The SCK cadence, the transfer widths and the completion of the transfers are
+unchanged; only the drive window of the protection lines changes.
+
 A quad read needs the QE bit of the flash set ([Status registers and quad enable](#flash-qe)). The
 BIOS sets it at boot when the master is present and the read uses four data lines. Without the
 master, the bit must already be set in the chip: the iCEBreaker target, for example, has no master

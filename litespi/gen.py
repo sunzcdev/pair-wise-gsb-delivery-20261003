@@ -79,6 +79,7 @@ class LiteSPICore(SoCMini):
         bus_standard   = "wishbone",
         bus_endianness = "big",
         with_master    = False,
+        shared         = False,
         sim            = False
     ):
         # CRG --------------------------------------------------------------------------------------
@@ -144,7 +145,8 @@ class LiteSPICore(SoCMini):
                 flash           = spiflash_module,
                 device          = platform.device,
                 default_divisor = int(divisor),
-                rate            = rate
+                rate            = rate,
+                shared          = shared
             )
 
         # SPI Flash Core / MMAP --------------------------------------------------------------------
@@ -200,6 +202,7 @@ def main():
     parser.add_argument("--bus-standard",   default="wishbone",   help="Bus Standard (wishbone, axi-lite).")
     parser.add_argument("--bus-endianness", default="big",        help="Bus Endianness (big, little).")
     parser.add_argument("--with-master",    action='store_true',  help="Enable Master (For Control & Writes).")
+    parser.add_argument("--shared",         action='store_true',  help="Shared SPI bus: only drive WP#/HOLD# (DQ2/DQ3) while the target is selected.")
     parser.add_argument("--sim",            action='store_true',  help="Integrate LiteSPIPHYModel in core for simulation.")
     args = parser.parse_args()
 
@@ -220,6 +223,7 @@ def main():
         bus_standard   = args.bus_standard,
         bus_endianness = args.bus_endianness,
         with_master    = args.with_master,
+        shared         = args.shared,
         sim            = args.sim,
     )
     builder  = Builder(core, output_dir="build")

@@ -48,6 +48,11 @@ class LiteSPISDRPHYCore(LiteXModule):
     clk_io : LiteXModule or None
         Optional clock-only backend providing a virtual clock pad and startup-cycle requirements.
 
+    shared : bool
+        The SPI lines are shared with another target: only drive WP#/HOLD# (x1 pads) or DQ2/DQ3
+        (x4 pads of a module that never uses them for data) while this target is selected, and
+        release them otherwise, so the other target can use the lines as quad data.
+
     Attributes
     ----------
     source : Endpoint(spi_phy2core_layout), out
@@ -62,7 +67,7 @@ class LiteSPISDRPHYCore(LiteXModule):
     clk_divisor : CSRStorage
         Register which holds a clock divisor value applied to clkgen.
     """
-    def __init__(self, pads, flash, device, clock_domain, default_divisor=9, extra_latency=0, io=None, clk_io=None, **kwargs):
+    def __init__(self, pads, flash, device, clock_domain, default_divisor=9, extra_latency=0, io=None, clk_io=None, shared=False, **kwargs):
         self.source           = source = stream.Endpoint(spi_phy2core_layout)
         self.sink             = sink   = stream.Endpoint(spi_core2phy_layout)
         self.cs               = Signal().like(pads.cs_n)
@@ -158,14 +163,18 @@ class LiteSPISDRPHYCore(LiteXModule):
                 i = pads.miso,
                 o = dq_i[1]
             )
-            # WP#/HOLD# high.
-            self.comb += spi_wp_hold_x1(pads)
+            # WP#/HOLD# high: always on a dedicated bus, only while selected on a shared bus.
+            if shared:
+                self.specials += spi_wp_hold_x1_tristate(pads, cs_control.enable)
+            else:
+                self.comb += spi_wp_hold_x1(pads)
         else:
             dq_o  = Signal().like(pads.dq)
             dq_i  = Signal().like(pads.dq)
             dq_oe = Signal().like(pads.dq)
-            # WP#/HOLD# (DQ2/DQ3) high when the module never uses them for data.
-            wp_hold_mask = spi_wp_hold_x4_mask(bus_width, flash)
+            # WP#/HOLD# (DQ2/DQ3) high when the module never uses them for data: always on a
+            # dedicated bus, only while this target is selected on a shared bus.
+            wp_hold_mask = spi_wp_hold_x4_mask(bus_width, flash, oe=cs_control.enable if shared else None)
             self.specials += SDRTristate(
                     io = pads.dq,
                     o  = dq_o  | wp_hold_mask,

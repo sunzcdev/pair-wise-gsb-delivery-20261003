@@ -65,6 +65,7 @@ platform.
 | `extra_latency` | SDR, 1:2 | `0` | Extra sampling delay (SDR: `int()` of the value, in PHY clock cycles; 1:2: steps of 0.5, each one PHY clock cycle, other values raise a `ValueError`) |
 | `cs_delay` | SDR, 1:2 | `10` | System cycles with CS high between two commands to the same chip |
 | `with_sdr_cs` | SDR, 1:2 | `True` | Registers `cs_n` in an I/O register (`SDROutput`) |
+| `shared` | SDR, 1:2 | `False` | Drives WP#/HOLD# (DQ2/DQ3 of x4 pads) only while the target is selected, for a bus shared with another target |
 | `io` | SDR | `None` | Full I/O backend (`LiteSPISTARTUPE3`); exclusive with `clk_io` |
 | `clk_io` | SDR | `None` | Clock-only backend, chosen from `device` when the pads have no `clk` |
 
@@ -116,6 +117,7 @@ non-LiteX design, in `build/gateware/` of the working directory.
 | `--bus-standard` | `wishbone` | `wishbone` or `axi-lite` |
 | `--bus-endianness` | `big` | Byte order of the memory bus |
 | `--with-master` | off | Exposes a second bus to the master registers |
+| `--shared` | off | Shared SPI bus: WP#/HOLD# (DQ2/DQ3) driven only while the target is selected |
 | `--vendor` | `xilinx` | `xilinx`, `altera`, `intel` or `lattice`: the I/O primitives |
 | `--sim` | off | Replaces the PHY by `LiteSPIPHYModel` |
 | `--clk-freq` | `100e6` | System clock frequency of the generated core, written as `CONFIG_CLOCK_FREQUENCY` |

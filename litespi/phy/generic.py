@@ -45,6 +45,11 @@ class LiteSPIPHY(LiteXModule):
     extra_latency : int
         Compensate for additional Output/Input latency
 
+    shared : bool
+        The SPI lines are shared with another target: only drive WP#/HOLD# (or DQ2/DQ3 of x4
+        pads) while this target is selected and release them otherwise. Defaults to the fixed
+        protection behavior of a dedicated bus.
+
     Attributes
     ----------
     source : Endpoint(spi_phy2core_layout), out

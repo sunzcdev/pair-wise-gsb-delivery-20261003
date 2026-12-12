@@ -51,6 +51,11 @@ class LiteSPIDDRPHYCore(LiteXModule):
     default_divisor : int
         Default SCK divisor.
 
+    shared : bool
+        The SPI lines are shared with another target: only drive WP#/HOLD# (x1 pads) or DQ2/DQ3
+        (x4 pads of a module that never uses them for data) while this target is selected, and
+        release them otherwise, so the other target can use the lines as quad data.
+
     Attributes
     ----------
     source : Endpoint(spi_phy2core_layout), out
@@ -65,7 +70,7 @@ class LiteSPIDDRPHYCore(LiteXModule):
     clk_divisor : CSRStorage
         Register which holds the default SCK divisor.
     """
-    def __init__(self, pads, flash, extra_latency=0, clock_domain="sys", default_divisor=1, **kwargs):
+    def __init__(self, pads, flash, extra_latency=0, clock_domain="sys", default_divisor=1, shared=False, **kwargs):
         self.source           = source = stream.Endpoint(spi_phy2core_layout)
         self.sink             = sink   = stream.Endpoint(spi_core2phy_layout)
         self.cs                        = Signal().like(pads.cs_n)
@@ -114,9 +119,13 @@ class LiteSPIDDRPHYCore(LiteXModule):
         dq_oe = Signal(len(dq))
 
         # WP#/HOLD# high: x1 pads, or DQ2/DQ3 of x4 pads when the module never uses them for data.
-        wp_hold_mask = spi_wp_hold_x4_mask(bus_width, flash)
+        # On a shared bus, only drive them while this target is selected.
+        wp_hold_mask = spi_wp_hold_x4_mask(bus_width, flash, oe=cs_control.enable if shared else None)
         if hasattr(pads, "miso"):
-            self.comb += spi_wp_hold_x1(pads)
+            if shared:
+                self.specials += spi_wp_hold_x1_tristate(pads, cs_control.enable)
+            else:
+                self.comb += spi_wp_hold_x1(pads)
         self.specials += DDRTristate(
             io  = dq,
             o1  =  dq_o[0] | wp_hold_mask,  o2 =  dq_o[1] | wp_hold_mask,
