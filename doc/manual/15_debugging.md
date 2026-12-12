@@ -112,8 +112,11 @@ fabric](#ecp5-phy)). Its limits matter when debugging:
   clears the counts and the detections, so a detection stays raised for about 525 ns after the
   last burst ([OOB checker](#ecp5-oob-rx)). The bench target runs at 90 MHz, the LiteX-Boards
   ECPIX-5 target at 75 MHz.
-- The ECP5 controller latches an ALIGN that arrives once its own COMWAKE is sent, before the
-  COMWAKE detection of the drive has ended, since some drives start their ALIGN early.
+- The ECP5 controller keeps an ALIGN that arrives once its own COMWAKE is sent, before the
+  COMWAKE detection of the drive has ended, since some drives start their ALIGN early. The
+  candidate belongs to the wake round that sampled it: it is usable in AWAIT-ALIGN only and is
+  dropped when a new round starts, so a retry does not shorten the next handshake. The
+  `early_align` status tells a pending observation, a confirmed round and a discarded one apart.
 
 ## Hardware setup {#dbg-hardware}
 

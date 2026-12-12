@@ -319,11 +319,11 @@ stop, returns to RESET and runs a full OOB sequence. The BIOS `sata_init` comman
 | File | Content |
 |-------------------------------------|-------------------------------------------------------|
 | `litesata/phy/__init__.py` | `LiteSATAPHY`: selection, connections, link monitor, registers |
-| `litesata/phy/ctrl.py` | `LiteSATAPHYCtrl`, `LiteSATAPHYLinkMonitor` |
+| `litesata/phy/ctrl.py` | `LiteSATAPHYCtrl`, `LiteSATAPHYEarlyAlign`, `LiteSATAPHYLinkMonitor` |
 | `litesata/phy/datapath.py` | `LiteSATAPHYDatapath` and its TX, RX and ALIGN timer parts |
 | `litesata/common.py` | `phy_description`, `primitives` |
 | `test/test_phy.py` | Device selection, RX realignment |
-| `test/test_phy_ctrl.py` | Controller constructor, ECP5 early ALIGN latch, link monitor |
+| `test/test_phy_ctrl.py` | Controller constructor, early ALIGN lifetime, link monitor |
 
 Where to go next: [Xilinx transceiver PHYs](#xilinx-phys) for the wrappers,
 [Lattice ECP5 PHY with OOB in fabric](#ecp5-phy) for OOB in the fabric,

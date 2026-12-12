@@ -16,7 +16,7 @@ from liteiclink.serdes.serdes_ecp5 import SerDesECP5PLL, SerDesECP5
 
 from litesata.common import *
 from litesata.common import _PulseSynchronizer
-from litesata.phy.ctrl import LiteSATAPHYCtrl
+from litesata.phy.ctrl import LiteSATAPHYCtrl, LiteSATAPHYEarlyAlign
 
 # Pads ---------------------------------------------------------------------------------------------
 
@@ -208,20 +208,15 @@ class ECP5LiteSATAPHYCtrl(LiteSATAPHYCtrl):
         fsm         = self.fsm
         align_count = Signal(2)
 
-        # Latch ALIGN received before the controller has left COMWAKE.
-        align_seen     = Signal()
-        align_polarity = Signal()
-        self.sync += If(fsm.ongoing("COMWAKE"),
-            align_seen.eq(0)
-        ).Elif(
-            sink.valid &
-            (sink.charisk == 0b0001) &
-            ((sink.data == primitives["ALIGN"]) | (sink.data == primitives["ALIGN_N"])),
-            align_seen.eq(1),
-            align_polarity.eq(sink.data == primitives["ALIGN_N"])
-        )
+        # Early ALIGN candidate.
+        #
+        # A drive starts its ALIGN as soon as its own COMWAKE is out, before the COMWAKE
+        # detection of the checker is released: the primitive can be gone when AWAIT-ALIGN is
+        # reached. The candidate is bound to the wake round that sampled it and is usable in
+        # AWAIT-ALIGN only ([LiteSATAPHYEarlyAlign]).
+        self.early_align = early_align = LiteSATAPHYEarlyAlign(sink)
 
-        # Bound sticky COMWAKE and require a short ALIGN dwell.
+        # Bound sticky COMWAKE and require a short ALIGN dwell on the normal path.
         nocomwake_timer    = WaitTimer(ceil(0.4e-6*clk_freq))
         align_accept_timer = WaitTimer(ceil(20e-6*clk_freq))
         self.submodules += nocomwake_timer, align_accept_timer
@@ -246,9 +241,18 @@ class ECP5LiteSATAPHYCtrl(LiteSATAPHYCtrl):
             source.data.eq(0x4a4a4a4a),  # D10.2
             source.charisk.eq(0b0000),
             self.align_timer.wait.eq(1),
-            If(align_seen,
-                NextValue(trx.rx_polarity, align_polarity),
-                # Require three consecutive qualified primitives before entering READY.
+            # The only phase where an early candidate is usable.
+            early_align.handoff.eq(1),
+            If(early_align.valid,
+                # The early primitive of this round is the genuine one: use it with the
+                # polarity it was received with, and let the exchange continue from it.
+                NextValue(trx.rx_polarity, early_align.polarity),
+                early_align.consume.eq(1),
+                NextValue(align_count, 2),
+                NextState("SEND-ALIGN")
+            ).Elif(sink.valid & (sink.charisk == 0b0001) &
+                   ((sink.data == primitives["ALIGN"]) | (sink.data == primitives["ALIGN_N"])),
+                NextValue(trx.rx_polarity, sink.data == primitives["ALIGN_N"]),
                 NextValue(align_count, 2),
                 NextState("SEND-ALIGN")
             )
@@ -260,10 +264,14 @@ class ECP5LiteSATAPHYCtrl(LiteSATAPHYCtrl):
             source.charisk.eq(0b0001),
             If(sink.valid,
                 # Accept repeated ALIGN after a dwell; accept other primitives immediately.
+                # Once this round used the early candidate the dwell is already served, so the
+                # normal flow does not wait the whole timeout again after the handoff.
                 If((sink.charisk == 0b0001) &
                    (valid_non_align |
-                    ((sink.data == primitives["ALIGN"]) & align_accept_timer.done)),
+                    ((sink.data == primitives["ALIGN"]) &
+                     (align_accept_timer.done | early_align.via_early))),
                     If(align_count == 0,
+                        early_align.confirm.eq(1),
                         NextState("READY")
                     ).Else(
                         NextValue(align_count, align_count - 1)
@@ -272,6 +280,24 @@ class ECP5LiteSATAPHYCtrl(LiteSATAPHYCtrl):
                     NextValue(align_count, 2)
                 )
             )
+        ]
+
+        # Wake rounds: sampled while the COMWAKE handshake of the drive is open (AWAIT-COMWAKE,
+        # AWAIT-NO-COMWAKE) and usable in AWAIT-ALIGN. A new round opens on entrance into RESET:
+        # power-up, a timer retry (re-training) or a lost link. These ongoing() signals come last:
+        # overriding a state action list drops what was added to that state before.
+        reset_state = fsm.ongoing("RESET")
+        reset_state_d = Signal()
+        restart = Signal()
+        self.sync += reset_state_d.eq(reset_state)
+        self.comb += [
+            # One pulse per round. The timer reset of the base controller is not visible on
+            # fsm.next_state, so the state itself is watched.
+            restart.eq(reset_state & ~reset_state_d),
+            early_align.capture.eq(
+                fsm.ongoing("AWAIT-COMWAKE") |
+                fsm.ongoing("AWAIT-NO-COMWAKE")),
+            early_align.restart.eq(restart),
         ]
 
 # ECP5LiteSATAPHY ----------------------------------------------------------------------------------

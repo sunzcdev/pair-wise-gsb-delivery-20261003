@@ -197,6 +197,115 @@ class LiteSATAPHYCtrl(LiteXModule):
         clk_period_us = 1e6/self.clk_freq
         return ceil(t/clk_period_us)
 
+# LiteSATAPHYEarlyAlign ----------------------------------------------------------------------------
+
+class LiteSATAPHYEarlyAlign(LiteXModule):
+    """Early ALIGN candidate of the COMWAKE/ALIGN handoff.
+
+    A drive can answer the COMWAKE of the host with a genuine ALIGN primitive before the wake
+    handshake is over, and the primitive can be gone before the controller reaches its ALIGN
+    state. This module keeps such an early primitive as a single in-flight candidate:
+
+    - ``capture`` is the early part of the round (COMWAKE sent, COMWAKE detection of the drive
+      not released yet): a qualified ALIGN, straight or inverted, in flight while it is set is
+      sampled with its polarity. Qualification is the acceptance range of the exchange: K28.3
+      on the first byte and the whole dword (ALIGN or ALIGN_N).
+    - ``handoff`` is the ALIGN state of the controller, the only phase where the candidate is
+      usable. A primitive therefore counts only when it was inside the acceptance range and the
+      handshake is in the phase that accepts it.
+    - ``consume`` ends the candidate when the handoff uses it.
+    - ``confirm`` records the normal completion of a round (entry into READY).
+    - ``restart`` opens a new round (power-up, timer retry, lost link).
+
+    One candidate slot and one round counter serve every round: the state follows the phases
+    that are active and the primitive in flight, never the number of primitives seen or the time
+    spent waiting, so a longer wait leaves no more observations pending.
+
+    The candidate belongs to the round that sampled it. Opening a round clears the candidate and
+    increments ``epoch``, and sampling is inhibited on that cycle, so a primitive received on the
+    boundary belongs to the round that ends there. An early observation of a previous round can
+    therefore never make the current one usable early, whether the round ended by a re-training,
+    by a short clock stop or by an ALIGN timeout. The status keeps the outcomes apart:
+
+    - ``pending``:   an early observation exists, the ALIGN state is still to come.
+    - ``confirmed``: the normal alignment of a round completed. This history is not cleared by a
+                     later round: ``confirmed_epoch`` is the identity of the round that
+                     confirmed, so a confirmation always keeps the same stable identity.
+    - ``discarded``: opening a new round voided an early observation of the round that just
+                     ended, because that round never confirmed its alignment.
+
+    ``via_early`` tells which qualified physical phase the current round used: set when the
+    handoff consumed the early candidate, clear when the ALIGN was received in the ALIGN state
+    itself. With ``epoch`` it identifies the sample, even when a later round receives the very
+    same dword pattern.
+    """
+    def __init__(self, sink):
+        # Control.
+        self.capture = Signal()
+        self.handoff = Signal()
+        self.consume = Signal()
+        self.confirm = Signal()
+        self.restart = Signal()
+
+        # Status.
+        self.epoch           = Signal(8)  # Identity of the current round.
+        self.valid           = Signal()   # Candidate usable in the current phase.
+        self.pending         = Signal()   # Early observation, ALIGN state still to come.
+        self.polarity        = Signal()   # Polarity of the sampled primitive (1: ALIGN_N).
+        self.via_early       = Signal()   # Current round used the early candidate.
+        self.confirmed       = Signal()   # A round completed its normal alignment.
+        self.confirmed_epoch = Signal(8)  # Identity of the round that confirmed.
+        self.discarded       = Signal()   # Early observation voided by a restart.
+
+        # # #
+
+        candidate    = Signal()
+        early_round  = Signal()  # This round sampled an early primitive.
+        round_ok     = Signal()  # This round confirmed its alignment.
+
+        # Qualified primitive: K28.3 on the first byte, whole dword, in flight.
+        aligned = sink.valid & (sink.charisk == 0b0001) & \
+            ((sink.data == primitives["ALIGN"]) | (sink.data == primitives["ALIGN_N"]))
+
+        self.comb += [
+            self.valid.eq(candidate & self.handoff),
+            self.pending.eq(candidate & ~self.handoff),
+        ]
+
+        self.sync += [
+            If(self.restart,
+                # New round: new identity, no candidate. An early observation of the round that
+                # ends here without a confirmation is void; the confirmation history stays.
+                self.epoch.eq(self.epoch + 1),
+                self.via_early.eq(0),
+                candidate.eq(0),
+                If(early_round & ~round_ok,
+                    self.discarded.eq(1)
+                ),
+                early_round.eq(0),
+                round_ok.eq(0),
+            ).Else(
+                If(self.confirm,
+                    self.confirmed.eq(1),
+                    self.confirmed_epoch.eq(self.epoch),
+                    self.discarded.eq(0),
+                    candidate.eq(0),
+                    round_ok.eq(1),
+                # The handoff accepted the candidate: it is spent within this round.
+                ).Elif(self.consume,
+                    candidate.eq(0),
+                    self.via_early.eq(1),
+                # Sample in the wake phase only; restart wins over a primitive on the boundary.
+                ).Elif(self.capture & aligned,
+                    candidate.eq(1),
+                    early_round.eq(1),
+                    self.polarity.eq(sink.data == primitives["ALIGN_N"]),
+                    # A fresh observation replaces the report of an older one.
+                    self.discarded.eq(0),
+                )
+            ),
+        ]
+
 # LiteSATAPHYLinkMonitor ---------------------------------------------------------------------------
 
 class LiteSATAPHYLinkMonitor(LiteXModule):

@@ -160,22 +160,51 @@ receive aligner that settles after the ALIGN exchange has started.
 | State | Generic behaviour | ECP5 behaviour |
 |----------------------|------------------------------|---------------------------------------------|
 | AWAIT-NO-COMWAKE | Wait for COMWAKE to drop | Same, or 0.4 µs at most |
-| AWAIT-ALIGN | Wait for ALIGN, CDR held | Use an ALIGN latched since COMWAKE, CDR free |
+| AWAIT-ALIGN | Wait for ALIGN, CDR held | Use the early ALIGN of the round, CDR free |
 | SEND-ALIGN | Three K28.3 primitives in a row | Three qualified dwords in a row |
 
 **Bounded COMWAKE.** Once its COMWAKE ends, a drive soon sends ALIGN. If the line does not stay
 quiet for the quiet interval in between, the COMWAKE detection of the checker stays raised. The
 controller leaves AWAIT-NO-COMWAKE after 0.4 µs even if the flag is set.
 
-**Early ALIGN.** The controller latches any ALIGN, straight or inverted, that arrives after it has
-sent its COMWAKE, with its polarity. AWAIT-ALIGN moves on as soon as the latch is set, so a drive
-that answers early is not missed. The clock and data recovery is not held in this state: it keeps
-tracking the ALIGN stream.
+**Early ALIGN.** A drive can answer the COMWAKE of the host with ALIGN before the wake handshake is
+over, and the primitive can be gone when AWAIT-ALIGN is reached. `LiteSATAPHYEarlyAlign` keeps such
+a primitive as a single in-flight candidate of the current round:
+
+- It is sampled in the wake phase of the round, AWAIT-COMWAKE and AWAIT-NO-COMWAKE, and only when
+  its dword is in the acceptance range of the exchange: K28.3 on the first byte and the whole
+  dword, ALIGN or ALIGN_N.
+- It is usable in AWAIT-ALIGN only, the phase that accepts it, with the polarity it was received
+  with. A primitive that lands on the phase boundary is therefore still used, and one received in
+  any other phase is ignored.
+- A round that used it does not wait the 20 µs dwell of SEND-ALIGN again: the primitive has
+  already been on the line for part of the handshake. A round that only sees ALIGN in AWAIT-ALIGN
+  keeps the dwell unchanged, and so does the whole generic path.
+
+**Round identity.** Each handshake attempt is a round, opened on entrance into RESET: power-up, a
+timer retry, or a lost link. A round has an identity (`epoch`) and the candidate is bound to it:
+the candidate is cleared when a round opens and never sampled on that cycle. An early observation
+of a previous round cannot make the current one usable early, after a re-training as after a short
+clock stop. The status keeps the outcomes apart:
+
+| Status | Meaning |
+|------------------------|-------------------------------------------------------------------------|
+| `pending` | An early observation exists, AWAIT-ALIGN is still to come |
+| `confirmed` | A round completed its normal alignment |
+| `confirmed_epoch` | Identity of the round that confirmed: the history keeps it |
+| `discarded` | A round opened after an early observation that never confirmed |
+| `via_early` | This round used the early candidate, not an ALIGN of AWAIT-ALIGN |
+| `epoch` | Identity of the current round |
+
+One candidate slot, one round counter and one flag per outcome hold all of this: the state follows
+the active phase and the single primitive in flight, and a longer wait leaves no more observations
+pending.
 
 **Qualified primitives.** In SEND-ALIGN, the controller compares the whole dword, not only its
 first byte. A dword that matches a known primitive other than ALIGN counts at once. A repeated
-ALIGN counts only after 20 µs in the state, the time for the aligner to settle. Three counted dwords
-in a row move the controller to READY; any other dword restarts the count.
+ALIGN counts only after 20 µs in the state, the time for the aligner to settle, or at once when the
+round used an early candidate. Three counted dwords in a row move the controller to READY; any
+other dword restarts the count.
 
 ## TX filler and receive flags {#ecp5-sync}
 
@@ -242,8 +271,8 @@ transceiver that offers raw data, 8b/10b and a loss-of-signal output.
 - Make the bursts with a transition-rich pattern at the Gen1 OOB frequency, timed in Gen1 UI.
 - Classify the received gaps from the loss-of-signal output with wide windows, and wait for several
   matching gaps in a row before declaring a detection.
-- Expect the drive to send ALIGN right after its COMWAKE: latch it early, and bound any wait for a
-  detection flag to drop.
+- Expect the drive to send ALIGN right after its COMWAKE: keep it as a candidate of the wake
+  round, bound to that round, and bound any wait for a detection flag to drop.
 - Never let the TX path idle on a constant word once the link is up: fill with SYNC.
 - Implement the [transceiver contract](#phy-contract) and reuse the generic controller, overriding
   only the states that need it.
@@ -261,9 +290,10 @@ transceiver that offers raw data, 8b/10b and a loss-of-signal output.
 | File | Content |
 |-----------------------------------------|---------------------------------------------------|
 | `litesata/phy/ecp5sataphy.py` | The PHY, CRG, OOB generator, OOB checker, controller |
+| `litesata/phy/ctrl.py` | `LiteSATAPHYCtrl`, `LiteSATAPHYEarlyAlign`, link monitor |
 | `litesata/phy/__init__.py` | Selection on `LFE5UM5G-`, Gen2 check |
 | `bench/ecpix5.py` | ECPIX-5 bench target, BIST, UARTBone |
-| `test/test_phy_ctrl.py` | Early ALIGN latch of the ECP5 controller |
+| `test/test_phy_ctrl.py` | Early ALIGN lifetime of the ECP5 controller |
 
 Where to go next: [PHY architecture and OOB controller](#phy-architecture) for the generic
 controller, [ECP5 bring-up notes](#dbg-ecp5) for the measurements, [Supported FPGAs and
