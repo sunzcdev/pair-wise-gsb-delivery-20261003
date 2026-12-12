@@ -49,6 +49,7 @@ Link layer JESD204C (`litejesd204.link_204c`):
 
 Transport layer (`litejesd204.transport`, shared):
  - Converters <--> lanes mapping.
+ - Optional bounded sample-group assembler for staggered converters (round identity, finite wait).
  - Simple Transport Layer Pattern (STPL) generator/checker.
  - No control bits: CS is advertised in the ILAS but no control bits are inserted (use cs=0).
 

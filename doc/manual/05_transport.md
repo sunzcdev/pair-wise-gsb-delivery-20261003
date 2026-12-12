@@ -10,12 +10,13 @@ standard are explained in [JESD204 in a nutshell](#jesd204-primer).
 | Item | Value |
 |-----------------------|----------------------------------------------------------------|
 | Classes | `LiteJESD204BTransportTX`, `LiteJESD204BTransportRX` |
+| Group assembler | `LiteJESD204BSampleGroupAssembler` (optional, RX) |
 | Test pattern classes | `LiteJESD204BSTPLGenerator`, `LiteJESD204BSTPLChecker` |
 | Standards | JESD204B and JESD204C: the same classes |
 | User side | One field per converter, `converter0` to `converter<M-1>` |
 | Lane side | One field per lane, `lane0` to `lane<L-1>` |
 | Lane width | 32 bits (JESD204B), 64 bits (JESD204C) |
-| Logic | Combinational: wiring only, no latency |
+| Logic | Combinational mapping (the group assembler is sequential) |
 | Clock domain | `jesd` |
 | Not supported | Control bits (CS), CF, HD |
 
@@ -66,6 +67,50 @@ in octets 0 and 1, then sample 1 in octets 2 and 3.
 
 The RX transport layer applies the same mapping in reverse. Both directions are combinational
 and add no latency.
+
+## Staggered converters {#tr-groups}
+
+The combinational RX mapping shows the words of the lane beats it last received. When the
+converters of one sample group do not arrive on the same beat, that readback can show a mixed-age
+combination that looks complete: the new round of converter 0 next to the previous round of
+converter 1. The two words happen to equal an earlier group often enough that a data change alone
+cannot tell a late converter from a repeated value.
+
+`LiteJESD204BTransportRX` can add a bounded assembler for this case, enabled with `group_window`.
+It carries, per converter, the sample identity (round index) supplied on `sink.valid` and
+`sink.round`, and it publishes a group only when every converter of one round has arrived. The
+readback of the plain transport layer is unchanged, so a design that does not set `group_window`
+sees the same combinational waveform as before.
+
+The assembler has two bounded stages. A reorder window of `group_window` rounds collects the
+converters of a round by round index, so a slot never mixes two rounds even when their words are
+equal. An output queue of `group_queue_depth` groups holds the rounds whose converters have all
+arrived; its head is on `group.source` and stays valid, with stable words, until the downstream
+takes it.
+
+| Port | Role |
+|---------------------------------|---------------------------------------------------------------|
+| `group.sink.valid` (in) | Converter presents a sample on this beat |
+| `group.sink.round` (in) | Sampling position (round index) of the sample |
+| `group.sink.ready` (in) | Downstream ready for the head group |
+| `group.source.valid` (out) | A complete common-round group is presented |
+| `group.source.round` (out) | Round of the presented group |
+| `group.source.data` (out) | One word per converter of the presented group |
+| `group.observed` (out) | Converter produced a sample (a zero word counts) |
+
+An early converter waits for the others for up to `group_timeout` beats (default `group_window`).
+A late converter with the same round completes the group on its capture edge, so a completed group
+adds at most one pipeline beat. A healthy lockstep beat yields one group per channel beat. A round
+that stays incomplete for the timeout is dropped alone, so the following rounds keep their round
+order, and a sample of an already-retired round, or one farther ahead than the window, never
+patches a newer group. With the downstream stalled, the head group and its words stay valid and
+newer legal samples keep filling the window; a full window counts further samples as capacity
+rejections rather than overwriting a confirmed result.
+
+The counters `groups_published`, `groups_delivered`, `samples_accepted`, `timeouts`,
+`boundary_rejects`, `cross_rounds` and `capacity_rejects` count real events and never change on a
+read. `clear` returns every register, flag and counter to its reset value. The state grows with
+the configured window, queue depth and number of converters, not with traffic or read cycles.
 
 ## Control bits and tail bits {#tr-tail-bits}
 
@@ -128,15 +173,17 @@ that nothing drives.
 
 ## In the code {#tr-code}
 
-| Class | File and role |
-|--------------------------------------|-----------------------------------------------------|
+| Class | Role |
+|---------------------------------------------|------------------------------------------|
 | `LiteJESD204BTransportTX` | `litejesd204/transport.py`: samples to lane octets |
-| `LiteJESD204BTransportRX` | `litejesd204/transport.py`: lane octets to samples |
+| `LiteJESD204BTransportRX` | `litejesd204/transport.py`: lane octets to samples; optional assembler |
+| `LiteJESD204BSampleGroupAssembler` | `litejesd204/transport.py`: staggered-converter assembly |
 | `LiteJESD204BSTPLGenerator` | `litejesd204/transport.py`: test pattern generator |
 | `LiteJESD204BSTPLChecker` | `litejesd204/transport.py`: test pattern checker, `errors` |
 
-The tests `test/test_transport.py` and `test/test_model.py` check the mapping against a Python
-model of the standard ([Simulation and tests](#simulation)).
+The tests `test/test_transport.py`, `test/test_sample_group.py` and `test/test_model.py` check
+the mapping and the group assembler against a Python model of the standard
+([Simulation and tests](#simulation)).
 
 Where to go next: [JESD204B link layer](#link-204b) for what happens to the lane words,
 [TX and RX cores](#cores) for `stpl_enable` and the `stpl_errors` register.
