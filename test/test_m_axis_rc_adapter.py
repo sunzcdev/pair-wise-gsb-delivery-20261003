@@ -51,6 +51,37 @@ def _rc_headers(data):
     return header0, header1
 
 
+def _rc_raw_header(*, bytecnt, cmpstatus, tag, dwlen=None, requesterid=0xCDEF,
+                   completerid=0x4567, lowaddr=0x35, bcm=0, poison=0, attr=0, tc=0):
+    # Build a Completion descriptor as presented by the Xilinx hard IP on the raw RC stream
+    # (bit positions match the fields decoded by MAxisRCAdapter).
+    if dwlen is None:
+        dwlen = bytecnt // 4
+    data = 0
+    data |= (dwlen & 0x3FF) << 32
+    data |= (attr & 0x3) << 92
+    data |= (tc & 0x7) << 89
+    data |= (bytecnt & 0xFFF) << 16
+    data |= (cmpstatus & 0x7) << 43
+    data |= (poison & 0x1) << 46
+    data |= (bcm & 0x1) << 29
+    data |= (completerid & 0xFFFF) << 72
+    data |= (lowaddr & 0x7F) << 0
+    data |= (tag & 0xFF) << 64
+    data |= (requesterid & 0xFFFF) << 48
+    return data
+
+
+def _out_cmpstatus(data):
+    # cmpstatus of the LitePCIe-formatted output header (header0, low 64 bits), bits 45:43.
+    return (data >> 45) & 0x7
+
+
+def _out_tag(data):
+    # Tag of the LitePCIe-formatted output header (header1, bits 64..127), bits 72:65.
+    return (data >> (64 + 8)) & 0xFF
+
+
 class TestMAxisRCAdapter(unittest.TestCase):
     def _run_case(self, data_width):
         keep_width = data_width // 8
@@ -245,3 +276,163 @@ class TestMAxisRCAdapter(unittest.TestCase):
                     )
                     self.assertEqual(out_user & 0x1, ecrc_user)
                     self.assertEqual((out_user >> 1) & 0x1, poison_data)
+
+
+class TestMAxisRCAdapterHeaderOnlyCompletion(unittest.TestCase):
+    """Header-only (no-payload) error Completions keep only the 4-DWord header valid."""
+
+    HEADER_KEEP = 0xFFF  # 12 valid header bytes, payload lanes deasserted.
+
+    def _run(self, data_width, in_packets, ready_pattern=None):
+        dut = MAxisRCAdapter(data_width)
+        keep_width = data_width // 8
+        beats = []
+        flat_beats = [beat for packet in in_packets for beat in packet]
+
+        @passive
+        def monitor():
+            for _ in range(256):
+                if (yield dut.m_axis_tvalid) and (yield dut.m_axis_tready):
+                    beats.append({
+                        "data":  (yield dut.m_axis_tdata),
+                        "keep":  (yield dut.m_axis_tkeep),
+                        "last":  (yield dut.m_axis_tlast),
+                        "sop":   (yield dut.m_axis_sop),
+                    })
+                yield
+
+        def stim():
+            yield dut.m_axis_tready.eq(1 if ready_pattern is None else ready_pattern[0])
+            yield
+            cyc = 0
+            for beat in flat_beats:
+                accepted = False
+                while not accepted:
+                    if ready_pattern is not None:
+                        yield dut.m_axis_tready.eq(ready_pattern[cyc % len(ready_pattern)])
+                    yield dut.s_axis_tvalid.eq(1)
+                    yield dut.s_axis_tdata.eq(beat["data"])
+                    yield dut.s_axis_tuser.eq(beat["user"])
+                    yield dut.s_axis_tlast.eq(beat["last"])
+                    yield
+                    accepted = bool((yield dut.s_axis_tready[0]))
+                    cyc += 1
+            yield dut.s_axis_tvalid.eq(0)
+            yield dut.s_axis_tlast.eq(0)
+
+        run_simulation(dut, [stim(), monitor()], vcd_name=None)
+        return beats, keep_width
+
+    def _error_packet(self, tag, status):
+        return [{
+            "data": _rc_raw_header(bytecnt=0, cmpstatus=status, tag=tag),
+            "user": 0,
+            "last": 1,
+        }]
+
+    def _short_success_packet(self, data_width, tag, payload_dword=0xDEADBEEF):
+        keep_width = data_width // 8
+        payload = payload_dword
+        return [
+            {"data": _rc_raw_header(bytecnt=4, cmpstatus=0, tag=tag), "user": 0, "last": 0},
+            {"data": payload, "user": (1 << keep_width) - 1, "last": 1},
+        ]
+
+    def test_header_only_error_keeps_header_bytes_only_all_widths(self):
+        for width in (128, 256, 512):
+            beats, keep_width = self._run(width, [self._error_packet(tag=0x11, status=0b001)])
+            self.assertEqual(len(beats), 1)
+            beat = beats[0]
+            self.assertEqual(beat["sop"], 1)
+            self.assertEqual(beat["last"], 1)
+            self.assertEqual(beat["keep"], self.HEADER_KEEP)
+            self.assertEqual(_out_cmpstatus(beat["data"]), 0b001)
+            self.assertEqual(_out_tag(beat["data"]), 0x11)
+
+    def test_two_consecutive_errors_each_terminate_all_widths(self):
+        for width in (128, 256, 512):
+            packets = (
+                [self._error_packet(tag=0x11, status=0b001)] +
+                [self._error_packet(tag=0x33, status=0b100)]
+            )
+            beats, _ = self._run(width, packets)
+            self.assertEqual(len(beats), 2)
+            for beat in beats:
+                self.assertEqual(beat["sop"], 1)
+                self.assertEqual(beat["last"], 1)
+                self.assertEqual(beat["keep"], self.HEADER_KEEP)
+            self.assertEqual(_out_tag(beats[0]["data"]), 0x11)
+            self.assertEqual(_out_cmpstatus(beats[0]["data"]), 0b001)
+            self.assertEqual(_out_tag(beats[1]["data"]), 0x33)
+            self.assertEqual(_out_cmpstatus(beats[1]["data"]), 0b100)
+
+    def test_error_then_short_success_does_not_share_data_all_widths(self):
+        for width in (128, 256, 512):
+            packets = (
+                [self._error_packet(tag=0x11, status=0b001)] +
+                [self._short_success_packet(width, tag=0x22)]
+            )
+            beats, keep_width = self._run(width, packets)
+            self.assertEqual(len(beats), 3)
+            # Error completion: header only, classified as error, its own tag.
+            self.assertEqual(beats[0]["sop"], 1)
+            self.assertEqual(beats[0]["last"], 1)
+            self.assertEqual(beats[0]["keep"], self.HEADER_KEEP)
+            self.assertEqual(_out_cmpstatus(beats[0]["data"]), 0b001)
+            self.assertEqual(_out_tag(beats[0]["data"]), 0x11)
+            # Short success: header beat then a payload beat, both carrying the success tag.
+            self.assertEqual(beats[1]["sop"], 1)
+            self.assertEqual(beats[1]["last"], 0)
+            self.assertEqual(_out_cmpstatus(beats[1]["data"]), 0)
+            self.assertEqual(_out_tag(beats[1]["data"]), 0x22)
+            self.assertEqual(beats[2]["sop"], 0)
+            self.assertEqual(beats[2]["last"], 1)
+            self.assertEqual(beats[2]["data"] & 0xFFFFFFFF, 0xDEADBEEF)
+            self.assertEqual(beats[2]["keep"] & 0xF, 0xF)
+
+    def test_header_only_error_survives_backpressure_all_widths(self):
+        ready_bursty = [1 if (i % 3) else 0 for i in range(64)]
+        for width in (128, 256, 512):
+            packets = (
+                [self._error_packet(tag=0x11, status=0b001)] +
+                [self._error_packet(tag=0x33, status=0b100)] +
+                [self._short_success_packet(width, tag=0x22)]
+            )
+            ref_beats, _ = self._run(width, packets)
+            got_beats, _ = self._run(width, packets, ready_pattern=ready_bursty)
+            self.assertEqual(got_beats, ref_beats)
+            self.assertEqual([b["keep"] for b in got_beats[:2]],
+                             [self.HEADER_KEEP, self.HEADER_KEEP])
+
+    def test_cross_beat_payload_keeps_header_and_tail_all_widths(self):
+        for width in (128, 256, 512):
+            keep_width = width // 8
+            lanes = width // 32
+            # Payload fills the SOP beat remainder, a whole beat, and leaves a 3-DWord tail.
+            payload_dws = (lanes - 4) + lanes + 3
+            hdr = _rc_raw_header(bytecnt=4 * payload_dws, cmpstatus=0, tag=0x44,
+                                  dwlen=payload_dws)
+            all_keep = (1 << keep_width) - 1
+            packet = [[
+                {"data": hdr,        "user": 0,         "last": 0},
+                {"data": all_keep,   "user": all_keep,  "last": 0},
+                {"data": all_keep,   "user": 0xFFF,     "last": 1},
+            ]]
+            beats, _ = self._run(width, packet)
+            self.assertEqual(len(beats), 3)
+            # SOP beat: header plus the first payload DWords, not treated as header-only.
+            # 128-bit presents the header DWords and the first payload DWords of the beat; the wide
+            # interfaces assert only the 12 header bytes on SOP (embedded payload is shifted out by
+            # the header extracter from the following beats).
+            sop_keep = all_keep if width == 128 else self.HEADER_KEEP
+            self.assertEqual(beats[0]["sop"], 1)
+            self.assertEqual(beats[0]["last"], 0)
+            self.assertEqual(beats[0]["keep"], sop_keep)
+            # Middle beat fully valid.
+            self.assertEqual(beats[1]["sop"], 0)
+            self.assertEqual(beats[1]["last"], 0)
+            self.assertEqual(beats[1]["keep"], all_keep)
+            # Tail beat: only the 3 final DWords valid, carries the end of the Completion.
+            self.assertEqual(beats[2]["sop"], 0)
+            self.assertEqual(beats[2]["last"], 1)
+            self.assertEqual(beats[2]["keep"], 0xFFF)

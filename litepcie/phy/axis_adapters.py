@@ -134,6 +134,13 @@ class MAxisRCAdapter(LiteXModule):
 
         header0 = Signal(64)
         header1 = Signal(64)
+        # A Completion without data (error Completion, Length/Byte Count = 0) occupies only its
+        # 4-DWord header: every byte past the 12 header bytes on the SOP beat is padding and must
+        # not be presented as payload. The wide interfaces already derive this keep from the hard
+        # IP tuser; build the same header-only mask from the descriptor for the 128-bit interface,
+        # whose SOP keep is otherwise forced all-ones.
+        header_only = Signal()
+        self.comb += header_only.eq(bytecnt == 0)
         self.comb += [
             header0.eq(Cat(
                 dwlen,
@@ -177,7 +184,11 @@ class MAxisRCAdapter(LiteXModule):
                     self.m_axis_tdata.eq(self.s_axis_tdata)
                 ),
                 If(self.m_axis_sop,
-                    self.m_axis_tkeep.eq(Replicate(C(1, 1), keep_width))
+                    If(header_only,
+                        self.m_axis_tkeep.eq(C(0xFFF, keep_width))
+                    ).Else(
+                        self.m_axis_tkeep.eq(Replicate(C(1, 1), keep_width))
+                    )
                 ).Else(
                     self.m_axis_tkeep.eq(self.s_axis_tuser[:keep_width])
                 ),
