@@ -90,6 +90,14 @@ Inter-frame gap insertion follows this FIFO, immediately before the PHY. A PHY
 with `integrated_ifg_inserter` owns the gap instead. Buffering after gap insertion
 would erase the idle cycles and is therefore invalid.
 
+The MAC clock-domain crossing treats resets as local to their clock domain. A
+frame accepted through `last` is committed and remains readable even if the
+opposite side resets while that completion is still pending. An unterminated
+frame fragment from a reset domain is cancelled at its frame boundary and does
+not merge with the next frame. A restarted consumer replays its interrupted
+frame from the first word, because its own frame state was reset as well.
+Complete frames take the normal cut-through path, with no added data bubbles.
+
 A PHY that cannot pause mid-frame requires an uninterrupted TX packet. Complete
 packet buffering provides that guarantee up to the configured maximum frame
 size; an upstream cut-through producer must otherwise guarantee the required

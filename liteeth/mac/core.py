@@ -20,46 +20,265 @@ from liteeth.fifo import PacketDropFIFO
 from liteeth.mac import crc, gap, padding, preamble
 from liteeth.mac.common import *
 
+# Frame-Aware Async FIFO ---------------------------------------------------------------------------
+
+class _LiteEthFrameAsyncFIFO(LiteXModule):
+    """Asynchronous stream FIFO with frame commit boundaries.
+
+    The regular AsyncFIFO resets both pointer domains whenever either side is reset. That is safe
+    for the stream pointers but also discards complete frames that the other side has not consumed
+    yet. This FIFO keeps the data and pointers across a local reset and rewinds only the work that
+    belongs to the interrupted frame:
+
+    - a write-side reset rewinds unread, uncommitted words to the start of the current frame and
+      notifies the read side to discard them;
+    - a read-side reset rewinds a partially consumed frame to its first word so the restarted
+      consumer receives the frame from a known boundary;
+    - complete frames are committed on their accepted ``last`` beat and remain readable.
+
+    Pointer synchronizers are reset-less: both clocks keep sampling while the other side resets.
+    Local resets only pause the affected interface, so recovery does not require a reset round trip
+    through the other clock domain.
+    """
+    def __init__(self, layout, depth, cd_from, cd_to):
+        self.sink   = sink   = stream.Endpoint(layout)
+        self.source = source = stream.Endpoint(layout)
+
+        # # #
+
+        depth_bits = log2_int(depth, True)
+        ptr_bits   = depth_bits + 1
+        full       = depth
+
+        description = sink.description
+        fifo_layout = [
+            ("payload", description.payload_layout),
+            ("param",   description.param_layout),
+            ("first",   1),
+            ("last",    1),
+        ]
+        data_width = layout_len(fifo_layout)
+        fifo_in    = Record(fifo_layout)
+        fifo_out   = Record(fifo_layout)
+
+        # Pointers and frame state survive a reset of their own clock domain. The reset logic
+        # below explicitly moves them to the last committed/frame-start boundary.
+        produce_bin  = Signal(ptr_bits, reset_less=True)
+        consume_bin  = Signal(ptr_bits, reset_less=True)
+        commit_bin   = Signal(ptr_bits, reset_less=True)
+        wr_start     = Signal(ptr_bits, reset_less=True)
+        rd_start     = Signal(ptr_bits, reset_less=True)
+        wr_frame     = Signal(reset_less=True)
+        rd_frame     = Signal(reset_less=True)
+        abort_toggle = Signal(reset_less=True)
+        abort_prev   = Signal(reset_less=True)
+        abort_pend   = Signal(reset_less=True)
+        abort_hold   = Signal(2, reset_less=True)
+
+        def to_gray(binary):
+            return binary ^ binary[1:]
+
+        def from_gray(gray):
+            bits = [None]*ptr_bits
+            bits[-1] = gray[-1]
+            for bit in reversed(range(ptr_bits - 1)):
+                bits[bit] = bits[bit + 1] ^ gray[bit]
+            return Cat(*bits)
+
+        produce_gray = Signal(ptr_bits)
+        consume_gray = Signal(ptr_bits)
+        commit_gray  = Signal(ptr_bits)
+        self.comb += [
+            produce_gray.eq(to_gray(produce_bin)),
+            consume_gray.eq(to_gray(consume_bin)),
+            commit_gray.eq(to_gray(commit_bin)),
+        ]
+
+        # Synchronizers are reset-less so a local reset cannot rewind the observed remote pointer.
+        def sync_to(gray, domain):
+            stage0 = Signal(ptr_bits, reset_less=True)
+            stage1 = Signal(ptr_bits, reset_less=True)
+            getattr(self.sync, domain).__iadd__([
+                stage0.eq(gray),
+                stage1.eq(stage0),
+            ])
+            return from_gray(stage1)
+
+        consume_bin_w = sync_to(consume_gray, cd_from)
+        produce_bin_r = sync_to(produce_gray, cd_to)
+        commit_bin_r  = sync_to(commit_gray,  cd_to)
+
+        abort_sync0 = Signal(reset_less=True)
+        abort_sync1 = Signal(reset_less=True)
+        getattr(self.sync, cd_to).__iadd__([
+            abort_sync0.eq(abort_toggle),
+            abort_sync1.eq(abort_sync0),
+        ])
+        abort_event = abort_sync1 ^ abort_prev
+
+        # Reset sources. A local reset is immediate; the other domain reset is synchronized before
+        # the local interface is paused. Neither one resets the FIFO storage or its pointers.
+        write_local_rst  = ResetSignal(cd_from, allow_reset_less=True)
+        read_local_rst   = ResetSignal(cd_to,   allow_reset_less=True)
+        write_remote_rst = Signal()
+        read_remote_rst  = Signal()
+        self.specials += [
+            MultiReg(read_local_rst,  write_remote_rst, odomain=cd_from),
+            MultiReg(write_local_rst, read_remote_rst,  odomain=cd_to),
+        ]
+        write_pause = write_local_rst | write_remote_rst
+        read_pause  = read_local_rst  | read_remote_rst
+
+        # Storage. Migen's simulation resets Memory storage with its write clock domain; explicit
+        # reset-less registers keep committed data alive across a local reset in simulation and in
+        # hardware. The CDC depths are small, so the register file is preferable here.
+        storage = Array([Signal(data_width, reset_less=True, name=f"mac_cdc_mem{n}")
+            for n in range(depth)])
+        write = Signal()
+
+        self.comb += [
+            fifo_in.payload.eq(sink.payload),
+            fifo_in.param.eq(sink.param),
+            fifo_in.first.eq(sink.first),
+            fifo_in.last.eq(sink.last),
+        ]
+
+        used = Signal(ptr_bits)
+        self.comb += [
+            used.eq(produce_bin - consume_bin_w),
+            sink.ready.eq((used != full) & ~write_pause),
+            write.eq(sink.valid & sink.ready),
+        ]
+
+        # Read side. The current word is selected directly from the register file.
+        ram_readable = Signal()
+        ram_ce       = Signal()
+        abort_block  = Signal()
+        self.comb += [
+            ram_readable.eq(consume_bin != produce_bin_r),
+            abort_block.eq(abort_pend | abort_event | (abort_hold != 0)),
+            ram_ce.eq(ram_readable & source.ready & ~read_local_rst & ~abort_block),
+            fifo_out.raw_bits().eq(storage[consume_bin[:depth_bits]]),
+            source.valid.eq(ram_readable & ~read_pause & ~abort_block),
+            source.first.eq(fifo_out.first),
+            source.last.eq(fifo_out.last),
+            source.payload.eq(fifo_out.payload),
+            source.param.eq(fifo_out.param),
+        ]
+
+        rd_committed = Signal()
+        self.comb += rd_committed.eq(
+            (rd_start != commit_bin_r) & ~(commit_bin_r - rd_start)[-1])
+
+        getattr(self.sync, cd_to).__iadd__([
+            abort_prev.eq(abort_sync1),
+            If(abort_hold != 0,
+                abort_hold.eq(abort_hold - 1)
+            ),
+            If(abort_event,
+                abort_pend.eq(1)
+            ),
+            If(read_local_rst,
+                # The local consumer has lost its frame context. If a beat is buffered but not
+                # consumed, or the frame already crossed its commit point, restart at the
+                # beginning of that frame. An unterminated, fully consumed old fragment is left
+                # alone so reset does not replay words the previous consumer already saw.
+                If(rd_frame & (ram_readable | rd_committed),
+                    consume_bin.eq(rd_start)
+                ),
+                rd_frame.eq(0),
+            ).Else(
+                If(abort_pend | abort_event,
+                    # The write side has rewound its uncommitted words to commit_bin. Only move
+                    # the read pointer when it is in that discarded region.
+                    If((consume_bin != commit_bin_r) & ~(consume_bin - commit_bin_r)[-1],
+                        consume_bin.eq(commit_bin_r),
+                    ),
+                    If(rd_frame & ((rd_start - commit_bin_r)[-1] == 0),
+                        rd_frame.eq(0),
+                    ),
+                    abort_pend.eq(0),
+                    abort_hold.eq(2),
+                ).Else(
+                    If(ram_ce,
+                        If(~rd_frame,
+                            rd_start.eq(consume_bin),
+                            rd_frame.eq(1),
+                        ),
+                        If(source.last,
+                            rd_frame.eq(0),
+                        ),
+                        consume_bin.eq(consume_bin + 1),
+                    ),
+                ),
+            ),
+        ])
+
+        getattr(self.sync, cd_from).__iadd__([
+            If(write_local_rst,
+                # Only an unread, uncommitted tail needs to be removed. If the other side already
+                # consumed it, keeping the pointers preserves the old word-stream behaviour.
+                If(wr_frame & (produce_bin != consume_bin_w),
+                    produce_bin.eq(wr_start),
+                    abort_toggle.eq(~abort_toggle),
+                ),
+                wr_frame.eq(0),
+            ).Else(
+                If(write,
+                    storage[produce_bin[:depth_bits]].eq(fifo_in.raw_bits()),
+                    If(~wr_frame,
+                        wr_start.eq(produce_bin),
+                        wr_frame.eq(1),
+                    ),
+                    If(sink.last,
+                        commit_bin.eq(produce_bin + 1),
+                        wr_frame.eq(0),
+                    ),
+                    produce_bin.eq(produce_bin + 1),
+                ),
+            ),
+        ])
+
+
 # MAC CDC ------------------------------------------------------------------------------------------
 
 class LiteEthMACCDC(LiteXModule):
-    """Stream clock-domain crossing with a reset common to both clock domains.
+    """Stream clock-domain crossing with frame-aware independent resets.
 
     sys and the PHY clock domains are reset independently (SoC reboot, PHY init/restart, ex
-    1000BASE-X autoneg). A one-sided AsyncFIFO reset desynchronizes its pointers, replaying stale
-    words or stalling the datapath, so either reset also resets the other side: the read side reset
-    follows the write side one and is released last. Domain resets are expected to last at least a
-    few cycles of the other domain.
+    1000BASE-X autoneg). Resetting an AsyncFIFO on one side only would desynchronize its pointers.
+    Instead, this crossing keeps the pointers and committed data alive, cancels only the frame
+    fragment owned by the resetting side, and lets a restarted reader resume from the first word of
+    its interrupted frame. Complete frames remain visible until the reader consumes their last
+    beat, even if a reset happens while that completion is waiting to be read.
     """
     def __init__(self, layout, cd_from, cd_to, depth, buffered):
         self.sink       = stream.Endpoint(layout)
         self.source     = stream.Endpoint(layout)
-        self.ext_rst_to = Signal() # Write side reset, synchronized to cd_to (resets the read side).
+        self.ext_rst_to = Signal() # Reset affecting the cd_to side (local or synchronized).
 
         # # #
 
-        # Common Reset.
-        write_ext_rst = Signal() # cd_to reset, synchronized to cd_from.
-        write_rst     = Signal() # Write side reset (cd_from).
-        self.specials += [
-            MultiReg(ResetSignal(cd_to, allow_reset_less=True), write_ext_rst, odomain=cd_from),
-            MultiReg(write_rst, self.ext_rst_to, odomain=cd_to),
-        ]
-        self.comb += write_rst.eq(ResetSignal(cd_from, allow_reset_less=True) | write_ext_rst)
+        # The buffered FIFO is an internal implementation detail: frame/pointer recovery works for
+        # both variants, so keep the parameter for API compatibility.
+        del buffered
 
-        # AsyncFIFO.
-        cdc = stream.AsyncFIFO(layout, depth, buffered=buffered)
-        cdc = ResetInserter(["write", "read"])(cdc)
-        cdc = ClockDomainsRenamer({"write": cd_from, "read": cd_to})(cdc)
-        self.submodules += cdc
+        fifo = _LiteEthFrameAsyncFIFO(layout, depth, cd_from, cd_to)
+        self.submodules += fifo
         self.comb += [
-            cdc.reset_write.eq(write_ext_rst),
-            cdc.reset_read.eq(self.ext_rst_to),
-            self.sink.connect(cdc.sink),
-            cdc.source.connect(self.source, omit={"valid"}),
-            # Mask the read side while either side is in reset.
-            self.source.valid.eq(cdc.source.valid & ~self.ext_rst_to & ~ResetSignal(cd_to, allow_reset_less=True)),
+            self.sink.connect(fifo.sink),
+            fifo.source.connect(self.source),
         ]
+
+        # Expose the read-side pause to downstream stages. This is the local cd_to reset plus the
+        # cd_from reset once it reaches cd_to, with no round trip back through cd_from.
+        write_local_rst = ResetSignal(cd_from, allow_reset_less=True)
+        read_local_rst  = ResetSignal(cd_to,   allow_reset_less=True)
+        read_remote_rst = Signal()
+        self.specials += [
+            MultiReg(write_local_rst, read_remote_rst, odomain=cd_to),
+        ]
+        self.comb += self.ext_rst_to.eq(read_local_rst | read_remote_rst)
 
 # MAC Core -----------------------------------------------------------------------------------------
 

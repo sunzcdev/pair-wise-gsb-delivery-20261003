@@ -22,7 +22,193 @@ class CDCDUT(LiteXModule):
         self.cdc    = LiteEthMACCDC([("data", 8)], cd_from=cd_from, cd_to=cd_to, depth=8, buffered=False)
 
 
+class FrameCDCDUT(LiteXModule):
+    def __init__(self):
+        self.cd_sys = ClockDomain("sys")
+        self.cd_eth = ClockDomain("eth")
+        self.cdc    = LiteEthMACCDC([("data", 8)], cd_from="sys", cd_to="eth", depth=8, buffered=False)
+
+
 class TestMACCDC(unittest.TestCase):
+    @staticmethod
+    def frame_writer(cdc):
+        def write_frame(datas, last=True):
+            for n, data in enumerate(datas):
+                yield cdc.sink.valid.eq(1)
+                yield cdc.sink.data.eq(data)
+                yield cdc.sink.last.eq(last and (n == len(datas) - 1))
+                yield
+                while not (yield cdc.sink.ready):
+                    yield
+            yield cdc.sink.valid.eq(0)
+        return write_frame
+
+    def test_complete_frame_survives_write_reset(self):
+        # A frame committed before a write-side reset remains readable. The unread, unterminated
+        # frame after it is cancelled, so the next frame starts on a clean boundary.
+        dut    = FrameCDCDUT()
+        frames = []
+        write_frame = self.frame_writer(dut.cdc)
+
+        def writer():
+            for _ in range(16):
+                yield
+            yield from write_frame([0x10, 0x11])
+            yield from write_frame([0x20, 0x21, 0x22, 0x23], last=False)
+            for _ in range(32):
+                yield
+            yield dut.cd_sys.rst.eq(1)
+            for _ in range(8):
+                yield
+            yield dut.cd_sys.rst.eq(0)
+            for _ in range(16):
+                yield
+            yield from write_frame([0x30, 0x31])
+            for _ in range(128):
+                yield
+
+        def reader():
+            yield "passive"
+            yield dut.cdc.source.ready.eq(0)
+            frame = []
+            for cycle in range(260):
+                if cycle == 120:
+                    yield dut.cdc.source.ready.eq(1)
+                if (yield dut.cdc.source.valid) and (yield dut.cdc.source.ready):
+                    frame.append((yield dut.cdc.source.data))
+                    if (yield dut.cdc.source.last):
+                        frames.append(frame)
+                        frame = []
+                yield
+
+        run_simulation(dut, {"sys": [writer()], "eth": [reader()]},
+            clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0x10, 0x11], [0x30, 0x31]])
+
+    def test_read_reset_replays_interrupted_frame(self):
+        # The consumer restarts with no frame context. An interrupted committed frame is replayed
+        # from its first word rather than continuing from an arbitrary middle beat.
+        dut    = FrameCDCDUT()
+        frames = []
+        beats  = []
+        write_frame = self.frame_writer(dut.cdc)
+
+        def writer():
+            for _ in range(16):
+                yield
+            yield from write_frame([0x10, 0x11, 0x12])
+            for _ in range(128):
+                yield
+            yield from write_frame([0x20, 0x21])
+            for _ in range(64):
+                yield
+
+        def reader():
+            yield "passive"
+            reset_done = False
+            frame      = []
+            yield dut.cdc.source.ready.eq(1)
+            for _ in range(260):
+                if not reset_done and len(beats) == 1:
+                    yield dut.cdc.source.ready.eq(0)
+                    yield dut.cd_eth.rst.eq(1)
+                    for _ in range(8):
+                        yield
+                    yield dut.cd_eth.rst.eq(0)
+                    yield dut.cdc.source.ready.eq(1)
+                    frame.clear()
+                    reset_done = True
+                if (yield dut.cdc.source.valid) and (yield dut.cdc.source.ready):
+                    data = (yield dut.cdc.source.data)
+                    beats.append(data)
+                    frame.append(data)
+                    if (yield dut.cdc.source.last):
+                        frames.append(frame)
+                        frame = []
+                yield
+
+        run_simulation(dut, {"sys": [writer()], "eth": [reader()]},
+            clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(beats[0], 0x10)
+        self.assertEqual(frames, [[0x10, 0x11, 0x12], [0x20, 0x21]])
+
+    def test_identical_adjacent_frames_keep_boundaries(self):
+        # Identical payloads make a stale last flag or a stale final word visible immediately.
+        dut    = FrameCDCDUT()
+        frames = []
+        write_frame = self.frame_writer(dut.cdc)
+
+        def writer():
+            for _ in range(16):
+                yield
+            yield from write_frame([0x40, 0x41])
+            yield from write_frame([0x40, 0x41])
+            yield from write_frame([0x40, 0x41, 0x40], last=False)
+            for _ in range(32):
+                yield
+            yield dut.cd_sys.rst.eq(1)
+            for _ in range(8):
+                yield
+            yield dut.cd_sys.rst.eq(0)
+            for _ in range(16):
+                yield
+            yield from write_frame([0x40, 0x41])
+            for _ in range(128):
+                yield
+
+        def reader():
+            yield "passive"
+            yield dut.cdc.source.ready.eq(0)
+            frame = []
+            for cycle in range(260):
+                if cycle == 120:
+                    yield dut.cdc.source.ready.eq(1)
+                if (yield dut.cdc.source.valid) and (yield dut.cdc.source.ready):
+                    frame.append((yield dut.cdc.source.data))
+                    if (yield dut.cdc.source.last):
+                        frames.append(frame)
+                        frame = []
+                yield
+
+        run_simulation(dut, {"sys": [writer()], "eth": [reader()]},
+            clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0x40, 0x41]]*3)
+
+    def test_read_reset_recovery_latency(self):
+        # Once the local reset is released, a preserved frame is visible again within three cycles
+        # of the (slow) consumer clock.
+        dut         = FrameCDCDUT()
+        write_frame = self.frame_writer(dut.cdc)
+
+        def writer():
+            for _ in range(16):
+                yield
+            yield from write_frame([0x50, 0x51])
+            for _ in range(128):
+                yield
+
+        def reader():
+            yield "passive"
+            yield dut.cdc.source.ready.eq(0)
+            while not (yield dut.cdc.source.valid):
+                yield
+            yield dut.cd_eth.rst.eq(1)
+            for _ in range(8):
+                yield
+            yield dut.cd_eth.rst.eq(0)
+            latency = 0
+            while not (yield dut.cdc.source.valid):
+                latency += 1
+                yield
+                self.assertLessEqual(latency, 3)
+            self.assertLessEqual(latency, 3)
+
+        run_simulation(dut, {"sys": [writer()], "eth": [reader()]},
+            clocks={"sys": 10, "eth": 8})
+
     def check_one_sided_reset(self, cd_from, cd_to, cd_reset):
         """Reset one side only and check no stale word leaks and new words go through."""
         dut      = CDCDUT(cd_from, cd_to)
