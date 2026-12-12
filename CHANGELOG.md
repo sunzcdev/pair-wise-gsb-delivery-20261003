@@ -5,6 +5,19 @@ Notable PyRTL changes are documented in this file. Only published PyPI releases 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added `SignalProvenance`, a diagnostic observer that can be attached to
+  `optimize`, `constant_propagation`, and `common_subexp_elimination` via their
+  new `observer` parameter. It records what happens to each signal of the
+  unoptimized design as optimization rewrites it, so a signal that is missing
+  from an optimized export can be located as a live signal (under its new
+  name), a folded constant, or confirmed unobservable - per signal and per
+  bit. The observer is passive: optimization results are unchanged, and no
+  extra data is kept unless an observer is requested.
+
 ## [1.0.3] - 2026-08-04
 
 ### Added

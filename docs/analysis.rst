@@ -27,6 +27,18 @@ Optimization
 
 .. autofunction:: pyrtl.optimize
 
+Optimization Provenance
+-----------------------
+
+.. autoclass:: pyrtl.SignalProvenance
+   :members:
+
+.. autoclass:: pyrtl.provenance.SignalFate
+   :members:
+
+.. autoclass:: pyrtl.provenance.BitFate
+   :members:
+
 Synthesis
 ---------
 

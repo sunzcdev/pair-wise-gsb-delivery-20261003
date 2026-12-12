@@ -48,6 +48,7 @@ def optimize(
     update_working_block: bool = True,
     block: Block = None,
     skip_sanity_check: bool = False,
+    observer=None,
 ):
     """Return an optimized version of a synthesized hardware block.
 
@@ -60,20 +61,30 @@ def optimize(
         before, during, and after the optimization passes (defaults to ``False``).
         :meth:`~Block.sanity_check` will always be performed in debug mode
         (:func:`set_debug_mode`).
+    :param observer: Optional optimization observer, such as
+        :class:`SignalProvenance<pyrtl.provenance.SignalProvenance>`, that is
+        notified of every signal rewiring, constant folding, and removal
+        performed by the passes so the fate of pre-optimization signals can be
+        recorded for diagnostics. The observer is passive and does not change
+        the optimization result. Defaults to ``None``, which keeps no extra
+        data.
     """
     block = working_block(block)
     if not update_working_block:
         block = copy_block(block)
 
+    if observer is not None:
+        observer.begin_block(block)
+
     with set_working_block(block, no_sanity_check=True):
         if (not skip_sanity_check) or _get_debug_mode():
             block.sanity_check()
-        _remove_wire_nets(block, skip_sanity_check)
-        _remove_slice_nets(block, skip_sanity_check)
-        constant_propagation(block, True)
-        _remove_unlistened_nets(block)
-        common_subexp_elimination(block)
-        _optimize_inverter_chains(block, skip_sanity_check)
+        _remove_wire_nets(block, skip_sanity_check, observer)
+        _remove_slice_nets(block, skip_sanity_check, observer)
+        constant_propagation(block, True, observer)
+        _remove_unlistened_nets(block, observer)
+        common_subexp_elimination(block, observer=observer)
+        _optimize_inverter_chains(block, skip_sanity_check, observer)
         if (not skip_sanity_check) or _get_debug_mode():
             block.sanity_check()
     return block
@@ -150,7 +161,7 @@ def _get_inverter_chains(wire_src_dict, wire_dst_dict):
     return inverter_chains
 
 
-def _optimize_inverter_chains(block, skip_sanity_check=False):
+def _optimize_inverter_chains(block, skip_sanity_check=False, observer=None):
     """Optimizes inverter chains in the block.
 
     An inverter chain means two or more inverters directly connected to each other.
@@ -219,6 +230,16 @@ def _optimize_inverter_chains(block, skip_sanity_check=False):
             net_removal_set.update(inverters_to_remove)
             # Map the end wire of the inverter chain to the beginning wire.
             wire_producer[inverter_chain[-1]] = inverter_chain[start_idx - 1]
+            if observer is not None:
+                # The chain's end wire is now driven by the chain's beginning
+                # wire. The intermediate wires only fed the removed inverters,
+                # so their values no longer appear anywhere.
+                observer.alias(
+                    inverter_chain[-1],
+                    wire_producer.find_producer(inverter_chain[-1]),
+                )
+                for removed_wire in wires_to_remove[:-1]:
+                    observer.mark_unobservable(removed_wire)
 
     # This loop recreates the block with inverter chains removed. It adds each LogicNet
     # in the original block to the new block if it is not marked for removal, and
@@ -262,7 +283,7 @@ class _ProducerList:
         return item
 
 
-def _remove_wire_nets(block, skip_sanity_check=False):
+def _remove_wire_nets(block, skip_sanity_check=False, observer=None):
     """Remove all wire nodes from the block."""
 
     wire_src_dict = _ProducerList()
@@ -275,6 +296,8 @@ def _remove_wire_nets(block, skip_sanity_check=False):
             wire_src_dict[net.dests[0]] = net.args[0]
             if not isinstance(net.dests[0], Output):
                 wire_removal_set.add(net.dests[0])
+                if observer is not None:
+                    observer.alias(net.dests[0], net.args[0])
 
     # second full pass to create the new logic without the wire nets
     new_logic = set()
@@ -293,7 +316,7 @@ def _remove_wire_nets(block, skip_sanity_check=False):
         block.sanity_check()
 
 
-def _remove_slice_nets(block, skip_sanity_check=False):
+def _remove_slice_nets(block, skip_sanity_check=False, observer=None):
     """Remove all unneeded slice nodes from the block.
 
     Unneeded here means that the source and destination wires of a slice net are exactly
@@ -337,6 +360,8 @@ def _remove_slice_nets(block, skip_sanity_check=False):
             wire_src_dict[net.dests[0]] = net.args[0]
             if not isinstance(net.dests[0], Output):
                 wire_removal_set.add(net.dests[0])
+                if observer is not None:
+                    observer.alias(net.dests[0], net.args[0])
 
     # second full pass to create the new logic without the wire nets
     new_logic = set()
@@ -356,8 +381,12 @@ def _remove_slice_nets(block, skip_sanity_check=False):
         block.sanity_check()
 
 
-def constant_propagation(block, silence_unexpected_net_warnings=False):
+def constant_propagation(block, silence_unexpected_net_warnings=False, observer=None):
     """Removes excess constants in the block.
+
+    :param observer: Optional optimization observer, such as
+        :class:`SignalProvenance<pyrtl.provenance.SignalProvenance>`, that is
+        notified of signal rewrites performed by this pass.
 
     .. note::
 
@@ -365,12 +394,14 @@ def constant_propagation(block, silence_unexpected_net_warnings=False):
         but not listened to. These are expected to be removed by
         :func:`_remove_unlistened_nets`
     """
+    if observer is not None:
+        observer.begin_block(block)
     net_count = _NetCount(block)
     while net_count.shrinking():
-        _constant_prop_pass(block, silence_unexpected_net_warnings)
+        _constant_prop_pass(block, silence_unexpected_net_warnings, observer)
 
 
-def _constant_prop_pass(block, silence_unexpected_net_warnings=False):
+def _constant_prop_pass(block, silence_unexpected_net_warnings=False, observer=None):
     """Does one constant propagation pass"""
     valid_net_ops = "~&|^nrwcsm@"
     no_optimization_ops = "wcsm@"
@@ -409,6 +440,8 @@ def _constant_prop_pass(block, silence_unexpected_net_warnings=False):
             else:
                 nets_to_remove.add(net_checking)
                 new_wire_src[net_checking.dests[0]] = new_wire
+                if observer is not None:
+                    observer.alias(net_checking.dests[0], new_wire)
 
         if net_checking.op not in valid_net_ops:
             _constant_prop_error(
@@ -482,11 +515,11 @@ def _constant_prop_pass(block, silence_unexpected_net_warnings=False):
     for new_wirevector in wire_add_set:
         block.add_wirevector(new_wirevector)
 
-    _remove_unused_wires(block)
+    _remove_unused_wires(block, observer=observer)
 
 
 def common_subexp_elimination(
-    block: Block = None, abs_thresh: float = 1, percent_thresh: float = 0
+    block: Block = None, abs_thresh: float = 1, percent_thresh: float = 0, observer=None
 ):
     """Common Subexpression Elimination for PyRTL blocks.
 
@@ -494,13 +527,18 @@ def common_subexp_elimination(
         :ref:`working_block`.
     :param abs_thresh: absolute threshold for stopping optimization
     :param percent_thresh: percent threshold for stopping optimization
+    :param observer: Optional optimization observer, such as
+        :class:`SignalProvenance<pyrtl.provenance.SignalProvenance>`, that is
+        notified of signal rewrites performed by this pass.
     """
     block = working_block(block)
+    if observer is not None:
+        observer.begin_block(block)
     net_count = _NetCount(block)
 
     while net_count.shrinking(block, percent_thresh, abs_thresh):
         net_table = _find_common_subexps(block)
-        _replace_subexps(block, net_table)
+        _replace_subexps(block, net_table, observer)
 
 
 ops_where_arg_order_matters = "m@xc<>-"
@@ -565,7 +603,7 @@ def _const_to_int(wire, const_dict):
     return wire
 
 
-def _replace_subexps(block, net_table):
+def _replace_subexps(block, net_table, observer=None):
     """Removes unnecessary nets, connecting the common net's dest wire to unnecessary
     net's dest.
 
@@ -576,7 +614,7 @@ def _replace_subexps(block, net_table):
     wire_map = {}
     unnecessary_nets = []
     for nets in net_table.values():
-        _process_nets_to_discard(nets, wire_map, unnecessary_nets)
+        _process_nets_to_discard(nets, wire_map, unnecessary_nets, observer)
 
     block.logic.difference_update(unnecessary_nets)
     replace_wires(wire_map, block)
@@ -586,7 +624,7 @@ def _has_normal_dest_wire(net):
     return not isinstance(net.dests[0], (Register, Output))
 
 
-def _process_nets_to_discard(nets, wire_map, unnecessary_nets):
+def _process_nets_to_discard(nets, wire_map, unnecessary_nets, observer=None):
     """Helper for tracking how a group of related nets should be replaced with a common
     one.
 
@@ -609,9 +647,11 @@ def _process_nets_to_discard(nets, wire_map, unnecessary_nets):
             old_dst = net.dests[0]
             wire_map[old_dst] = dest_w
             unnecessary_nets.append(net)
+            if observer is not None:
+                observer.alias(old_dst, dest_w)
 
 
-def _remove_unlistened_nets(block):
+def _remove_unlistened_nets(block, observer=None):
     """Removes all nets that are not connected to an output wirevector.
 
     :param block: The block to operate over.
@@ -637,10 +677,10 @@ def _remove_unlistened_nets(block):
                 add_to_listened(net)
 
     block.logic = listened_nets
-    _remove_unused_wires(block)
+    _remove_unused_wires(block, observer=observer)
 
 
-def _remove_unused_wires(block, keep_inputs=True):
+def _remove_unused_wires(block, keep_inputs=True, observer=None):
     """Removes all unconnected wires from a block's wirevector_set.
 
     :param block: The block to operate over.
@@ -662,6 +702,11 @@ def _remove_unused_wires(block, keep_inputs=True):
             print("Input Wire, " + removed_wire.name + " has been" + term)
         if isinstance(removed_wire, Output):
             PyrtlInternalError("Output wire, " + removed_wire.name + " not driven")
+
+    if observer is not None:
+        for removed_wire in wire_removal_set:
+            if removed_wire not in valid_wires:
+                observer.mark_unobservable(removed_wire)
 
     block.wirevector_set = valid_wires
     block.wirevector_by_name = {wire.name: wire for wire in valid_wires}

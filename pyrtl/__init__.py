@@ -131,6 +131,9 @@ from .passes import (
     two_way_fanout,
 )
 
+# diagnostic provenance tracking for optimization passes
+from .provenance import SignalProvenance
+
 from .transform import (
     net_transform,
     wire_transform,
@@ -266,6 +269,8 @@ __all__ = [
     "two_way_concat",
     "direct_connect_outputs",
     "two_way_fanout",
+    # provenance
+    "SignalProvenance",
     # transform
     "net_transform",
     "wire_transform",
