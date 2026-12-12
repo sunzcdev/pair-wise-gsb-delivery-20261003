@@ -97,6 +97,256 @@ class TestMACCDC(unittest.TestCase):
         self.check_one_sided_reset(cd_from="eth", cd_to="sys", cd_reset="sys")
 
 
+class TestMACCDCFrames(unittest.TestCase):
+    def make_dut(self, cd_from="sys", cd_to="eth"):
+        return CDCDUT(cd_from=cd_from, cd_to=cd_to)
+
+    @staticmethod
+    def wait(cycles):
+        for _ in range(cycles):
+            yield
+
+    @staticmethod
+    def send_frame(dut, words, first=True):
+        for i, word in enumerate(words):
+            yield dut.cdc.sink.valid.eq(1)
+            yield dut.cdc.sink.data.eq(word)
+            yield dut.cdc.sink.first.eq(int(first and i == 0))
+            yield dut.cdc.sink.last.eq(int(i == len(words) - 1))
+            yield
+            while not (yield dut.cdc.sink.ready):
+                yield
+        yield dut.cdc.sink.valid.eq(0)
+        yield dut.cdc.sink.first.eq(0)
+        yield dut.cdc.sink.last.eq(0)
+
+    @staticmethod
+    def collect(dut, frames):
+        yield "passive"
+        yield dut.cdc.source.ready.eq(1)
+        frame = []
+        first = True
+        while True:
+            if (yield dut.cdc.source_frame_cancel):
+                frame = []
+                first = True
+            if (yield dut.cdc.source.valid):
+                if first:
+                    assert (yield dut.cdc.source.first)
+                frame.append((yield dut.cdc.source.data))
+                if (yield dut.cdc.source.last):
+                    frames.append(frame)
+                    frame = []
+                    first = True
+                else:
+                    first = False
+            yield
+
+    STATUS_NAMES = (
+        "sink_frame_count", "sink_complete_count", "sink_cancel_count",
+        "sink_cancelled_words", "sink_cancel_word_start", "sink_cancel_word_end",
+        "sink_accepted_count", "sink_ended_count", "sink_cancelled_count", "sink_in_flight",
+        "source_frame_count", "source_complete_count", "source_cancel_count",
+        "source_accepted_count", "source_ended_count", "source_cancelled_count",
+        "source_in_flight", "source_complete_word_start", "source_complete_word_end",
+    )
+
+    def record_status(self, dut, records):
+        yield "passive"
+        while True:
+            snapshot = {}
+            for name in self.STATUS_NAMES:
+                snapshot[name] = (yield getattr(dut.cdc, name))
+            records.append(snapshot)
+            yield
+
+    def test_frame_events_cross_both_clocks(self):
+        dut    = self.make_dut()
+        frames = []
+        status = []
+
+        def writer():
+            yield from self.wait(8)
+            yield from self.send_frame(dut, [0x10, 0x11, 0x12])
+            yield from self.send_frame(dut, [0x20, 0x21])
+            yield from self.wait(128)
+
+        run_simulation(dut, {
+            "sys": [writer(), self.record_status(dut, status)],
+            "eth": [self.collect(dut, frames)],
+        }, clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0x10, 0x11, 0x12], [0x20, 0x21]])
+        last = status[-1]
+        self.assertEqual(last["sink_frame_count"], 2)
+        self.assertEqual(last["sink_complete_count"], 2)
+        self.assertEqual(last["source_frame_count"], 2)
+        self.assertEqual(last["source_complete_count"], 2)
+        self.assertEqual(last["source_accepted_count"], 2)
+        self.assertEqual(last["sink_ended_count"], 2)
+        self.assertEqual(last["sink_cancelled_count"], 0)
+        self.assertEqual(last["source_cancelled_count"], 0)
+        self.assertEqual(last["source_in_flight"], 0)
+        self.assertEqual((last["source_complete_word_start"], last["source_complete_word_end"]),
+                         (3, 5))
+
+    def test_partial_frame_is_cancelled_not_completed(self):
+        dut    = self.make_dut()
+        frames = []
+        status = []
+
+        def writer():
+            yield from self.wait(8)
+            for word in [0xa0, 0xa1, 0xa2, 0xa3, 0xa4]:
+                yield dut.cdc.sink.valid.eq(1)
+                yield dut.cdc.sink.data.eq(word)
+                yield dut.cdc.sink.first.eq(int(word == 0xa0))
+                yield dut.cdc.sink.last.eq(0)
+                yield
+                while not (yield dut.cdc.sink.ready):
+                    yield
+            yield dut.cdc.sink.valid.eq(0)
+            yield dut.cdc.sink.first.eq(0)
+            yield from self.wait(64)
+            yield dut.cd_sys.rst.eq(1)
+            yield from self.wait(8)
+            yield dut.cd_sys.rst.eq(0)
+            yield from self.wait(64)
+            yield from self.send_frame(dut, [0xb0, 0xb1, 0xb2, 0xb3])
+            yield from self.wait(128)
+
+        run_simulation(dut, {
+            "sys": [writer(), self.record_status(dut, status)],
+            "eth": [self.collect(dut, frames)],
+        }, clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0xb0, 0xb1, 0xb2, 0xb3]])
+        last = status[-1]
+        self.assertEqual(last["sink_cancel_count"], 1)
+        self.assertEqual(last["source_cancel_count"], 1)
+        self.assertEqual(last["sink_cancelled_words"], 5)
+        self.assertEqual(last["sink_cancel_word_start"], 0)
+        self.assertEqual(last["sink_cancel_word_end"], 5)
+        self.assertEqual(last["sink_complete_count"], 1)
+        self.assertEqual(last["source_complete_count"], 1)
+
+    def test_completed_frame_result_survives_sink_reset(self):
+        dut    = self.make_dut()
+        frames = []
+        status = []
+
+        def writer():
+            yield from self.wait(8)
+            yield from self.send_frame(dut, [0x30, 0x31, 0x32])
+            yield from self.wait(96)
+            yield dut.cd_sys.rst.eq(1)
+            yield from self.wait(8)
+            yield dut.cd_sys.rst.eq(0)
+            yield from self.wait(64)
+            yield from self.send_frame(dut, [0x40, 0x41])
+            yield from self.wait(128)
+
+        run_simulation(dut, {
+            "sys": [writer(), self.record_status(dut, status)],
+            "eth": [self.collect(dut, frames)],
+        }, clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0x30, 0x31, 0x32], [0x40, 0x41]])
+        last = status[-1]
+        self.assertEqual(last["source_complete_count"], 2)
+        self.assertEqual(last["source_cancel_count"], 0)
+        self.assertEqual(last["sink_ended_count"], 2)
+        self.assertEqual(last["sink_accepted_count"], 2)
+        self.assertEqual(last["source_accepted_count"], 2)
+        self.assertEqual(last["sink_in_flight"], 0)
+
+    def test_identical_adjacent_frames_keep_distinct_boundaries(self):
+        dut    = self.make_dut()
+        frames = []
+        status = []
+
+        def writer():
+            yield from self.wait(8)
+            yield from self.send_frame(dut, [0xaa, 0xbb])
+            yield from self.send_frame(dut, [0xaa, 0xbb])
+            yield from self.wait(128)
+
+        run_simulation(dut, {
+            "sys": [writer(), self.record_status(dut, status)],
+            "eth": [self.collect(dut, frames)],
+        }, clocks={"sys": 10, "eth": 8})
+
+        self.assertEqual(frames, [[0xaa, 0xbb], [0xaa, 0xbb]])
+        last = status[-1]
+        self.assertEqual(last["sink_frame_count"], 2)
+        self.assertEqual(last["source_frame_count"], 2)
+        self.assertEqual(last["source_complete_count"], 2)
+        self.assertEqual(last["source_cancelled_count"], 0)
+
+    def test_line_reset_during_end_wait_keeps_sink_completion(self):
+        dut        = self.make_dut()
+        frames     = []
+        status     = []
+        stalled    = dict(value=False)
+        arm_stall  = dict(value=True)
+        reset_done = dict(value=False)
+
+        def writer():
+            yield from self.wait(8)
+            yield from self.send_frame(dut, [0x50, 0x51, 0x52, 0x53, 0x54])
+            yield from self.wait(128)
+            while not reset_done["value"]:
+                yield
+            yield from self.wait(64)
+            yield from self.send_frame(dut, [0x60, 0x61])
+            yield from self.wait(128)
+
+        def reader():
+            yield "passive"
+            yield dut.cdc.source.ready.eq(1)
+            frame = []
+            consumed = 0
+            while True:
+                if (yield dut.cdc.source_frame_cancel):
+                    frame = []
+                if (yield dut.cdc.source.valid):
+                    if (yield dut.cdc.source.ready):
+                        if (yield dut.cdc.source.first):
+                            frame = []
+                        frame.append((yield dut.cdc.source.data))
+                        consumed += 1
+                        if (yield dut.cdc.source.last):
+                            frames.append(frame)
+                            frame = []
+                        elif arm_stall["value"] and (consumed == 4):
+                            yield dut.cdc.source.ready.eq(0)
+                            stalled["value"] = True
+                if stalled["value"]:
+                    yield dut.cd_eth.rst.eq(1)
+                    yield from self.wait(8)
+                    yield dut.cd_eth.rst.eq(0)
+                    stalled["value"] = False
+                    arm_stall["value"] = False
+                    while (yield dut.cdc.source.valid):
+                        yield
+                    yield dut.cdc.source.ready.eq(1)
+                    reset_done["value"] = True
+                yield
+
+        run_simulation(dut, {
+            "sys": [writer(), self.record_status(dut, status)],
+            "eth": [reader()],
+        }, clocks={"sys": 10, "eth": 8})
+
+        self.assertIn([0x60, 0x61], frames)
+        self.assertNotIn([0x50, 0x51, 0x52, 0x53, 0x54], frames)
+        last = status[-1]
+        self.assertEqual(last["sink_complete_count"], 2)
+        self.assertEqual(last["sink_cancel_count"], 0)
+        self.assertEqual(last["source_complete_count"], 1)
+        self.assertEqual(last["source_cancel_count"], 1)
+
+
 class StreamPHY(LiteXModule):
     dw                      = 8
     integrated_ifg_inserter = True

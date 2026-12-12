@@ -22,6 +22,141 @@ from liteeth.mac.common import *
 
 # MAC CDC ------------------------------------------------------------------------------------------
 
+class _LiteEthMACCDCFrameMonitor(LiteXModule):
+    """Observe one clock side of a ready/valid frame stream.
+
+    The monitor is deliberately independent from the FIFO storage. It keeps the cumulative
+    observations in reset-less registers, so a local reset still aborts the active frame but does
+    not erase the fact that earlier frames completed or were cancelled.
+    """
+    IDLE      = 0
+    ACTIVE    = 1
+    COMPLETE  = 2
+    CANCELLED = 3
+
+    def __init__(self, frame_id_width):
+        self.xfer       = Signal()
+        self.first      = Signal()
+        self.last       = Signal()
+        self.frame_id   = Signal(frame_id_width)
+        self.reset      = Signal()
+
+        # Current frame state.
+        self.frame_active     = Signal(reset_less=True)
+        self.frame_start      = Signal()
+        self.frame_end        = Signal()
+        self.frame_complete   = Signal()
+        self.frame_cancel     = Signal()
+        self.frame_state      = Signal(2, reset_less=True)
+        self.frame_id_latched = Signal(frame_id_width, reset_less=True)
+        self.frame_words      = Signal(32, reset_less=True)
+        self.frame_word_start = Signal(32, reset_less=True)
+        self.frame_word_end   = Signal(32, reset_less=True)
+
+        # Frame identifier supplied to the other side of the CDC.
+        self.next_frame_id = Signal(frame_id_width, reset_less=True)
+        self.frame_id_out  = Signal(frame_id_width, reset_less=True)
+
+        # Cumulative observations. These survive resets by design.
+        self.frame_count      = Signal(32, reset_less=True)
+        self.complete_count   = Signal(32, reset_less=True)
+        self.cancel_count     = Signal(32, reset_less=True)
+        self.word_count       = Signal(32, reset_less=True)
+        self.cancelled_words  = Signal(32, reset_less=True)
+
+        # Last completed/cancelled frame. Complete and cancelled results have separate slots, so
+        # reading (or missing) one outcome cannot make the other outcome disappear.
+        self.complete_frame_id    = Signal(frame_id_width, reset_less=True)
+        self.complete_word_start  = Signal(32, reset_less=True)
+        self.complete_word_end    = Signal(32, reset_less=True)
+        self.cancel_frame_id      = Signal(frame_id_width, reset_less=True)
+        self.cancel_word_start    = Signal(32, reset_less=True)
+        self.cancel_word_end      = Signal(32, reset_less=True)
+
+        # # #
+
+        self.comb += self.frame_id_out.eq(
+            Mux(self.frame_active, self.frame_id_latched, self.next_frame_id))
+
+        start_req = self.xfer & ~self.reset & (~self.frame_active | self.first)
+        end_req   = self.xfer & ~self.reset & self.last
+        abort_req = self.reset & self.frame_active
+
+        self.sync += [
+            self.frame_start.eq(start_req),
+            self.frame_end.eq(end_req | abort_req),
+            self.frame_complete.eq(end_req),
+            self.frame_cancel.eq(abort_req),
+
+            If(abort_req,
+                self.cancel_count.eq(self.cancel_count + 1),
+                self.cancelled_words.eq(self.cancelled_words + self.frame_words),
+                self.cancel_frame_id.eq(self.frame_id_latched),
+                self.cancel_word_start.eq(self.frame_word_start),
+                self.cancel_word_end.eq(self.word_count),
+                self.frame_word_end.eq(self.word_count),
+                self.frame_state.eq(self.CANCELLED),
+                self.frame_active.eq(0),
+                self.frame_words.eq(0),
+            ).Else(
+                If(start_req,
+                    self.frame_count.eq(self.frame_count + 1),
+                    self.frame_id_latched.eq(self.frame_id),
+                    self.next_frame_id.eq(self.frame_id + 1),
+                    self.frame_word_start.eq(self.word_count),
+                    self.frame_words.eq(1),
+                    self.frame_state.eq(self.ACTIVE),
+                    self.frame_active.eq(1),
+                ).Elif(self.xfer & ~self.reset & self.frame_active,
+                    self.frame_words.eq(self.frame_words + 1),
+                ),
+                If(self.xfer & ~self.reset,
+                    self.word_count.eq(self.word_count + 1),
+                ),
+                If(end_req,
+                    self.complete_count.eq(self.complete_count + 1),
+                    self.complete_frame_id.eq(
+                        Mux(self.frame_active, self.frame_id_latched, self.frame_id)),
+                    self.complete_word_start.eq(
+                        Mux(self.frame_active, self.frame_word_start, self.word_count)),
+                    self.complete_word_end.eq(self.word_count + 1),
+                    self.frame_word_end.eq(self.word_count + 1),
+                    self.frame_state.eq(self.COMPLETE),
+                    self.frame_active.eq(0),
+                    self.frame_words.eq(Mux(start_req, 1, self.frame_words + 1)),
+                ),
+            ),
+        ]
+
+
+def _gray_encode(value):
+    return value ^ (value >> 1)
+
+
+def _gray_decode(value):
+    result = value
+    shift  = 1
+    while shift < len(value):
+        result ^= result >> shift
+        shift <<= 1
+    return result
+
+
+class _LiteEthMACCDCResetlessSync(LiteXModule):
+    """Gray-coded counter synchronizer whose destination copy survives local resets."""
+    def __init__(self, width, stages=2):
+        self.i = Signal(width)
+        self.o = Signal(width)
+
+        # # #
+
+        regs = [Signal(width, reset_less=True) for _ in range(stages)]
+        self.sync += regs[0].eq(self.i)
+        for src, dst in zip(regs, regs[1:]):
+            self.sync += dst.eq(src)
+        self.comb += self.o.eq(regs[-1])
+
+
 class LiteEthMACCDC(LiteXModule):
     """Stream clock-domain crossing with a reset common to both clock domains.
 
@@ -30,6 +165,12 @@ class LiteEthMACCDC(LiteXModule):
     words or stalling the datapath, so either reset also resets the other side: the read side reset
     follows the write side one and is released last. Domain resets are expected to last at least a
     few cycles of the other domain.
+
+    Frame observations separate three events: a frame accepted on the sink side, the natural end
+    of the frame on the source side, and a reset that aborts an active frame. The first two are
+    counted and crossed to both clock domains; aborted tails are counted independently. A frame
+    identifier travels with the stream, so acceptance, physical end and a reset-time cancellation
+    can be associated with the same frame even when adjacent frames carry identical data.
     """
     def __init__(self, layout, cd_from, cd_to, depth, buffered):
         self.sink       = stream.Endpoint(layout)
@@ -47,8 +188,29 @@ class LiteEthMACCDC(LiteXModule):
         ]
         self.comb += write_rst.eq(ResetSignal(cd_from, allow_reset_less=True) | write_ext_rst)
 
+        # Frame tracking. The identifier is only used inside the CDC; it is wide enough to keep
+        # every frame that can be in flight at the configured depth distinct.
+        frame_id_width = max(1, (depth - 1).bit_length() + 1)
+        if isinstance(layout, stream.EndpointDescription):
+            payload_layout = list(layout.payload_layout)
+            param_layout   = list(layout.param_layout)
+        else:
+            payload_layout = list(layout)
+            param_layout   = []
+        internal_description = stream.EndpointDescription(
+            payload_layout = payload_layout,
+            param_layout   = param_layout + [("_frame_id", frame_id_width)],
+        )
+        self.frame_id_width = frame_id_width
+
+        self.sink_monitor = sink_monitor = ClockDomainsRenamer(cd_from)(
+            _LiteEthMACCDCFrameMonitor(frame_id_width))
+        self.source_monitor = source_monitor = ClockDomainsRenamer(cd_to)(
+            _LiteEthMACCDCFrameMonitor(frame_id_width))
+        self.submodules += sink_monitor, source_monitor
+
         # AsyncFIFO.
-        cdc = stream.AsyncFIFO(layout, depth, buffered=buffered)
+        cdc = stream.AsyncFIFO(internal_description, depth, buffered=buffered)
         cdc = ResetInserter(["write", "read"])(cdc)
         cdc = ClockDomainsRenamer({"write": cd_from, "read": cd_to})(cdc)
         self.submodules += cdc
@@ -56,10 +218,103 @@ class LiteEthMACCDC(LiteXModule):
             cdc.reset_write.eq(write_ext_rst),
             cdc.reset_read.eq(self.ext_rst_to),
             self.sink.connect(cdc.sink),
-            cdc.source.connect(self.source, omit={"valid"}),
+            cdc.sink._frame_id.eq(sink_monitor.frame_id_out),
+            cdc.source.connect(self.source, omit={"valid", "_frame_id"}),
             # Mask the read side while either side is in reset.
             self.source.valid.eq(cdc.source.valid & ~self.ext_rst_to & ~ResetSignal(cd_to, allow_reset_less=True)),
+
+            # Sink-side observations.
+            sink_monitor.xfer.eq(self.sink.valid & self.sink.ready),
+            sink_monitor.first.eq(self.sink.first),
+            sink_monitor.last.eq(self.sink.last),
+            sink_monitor.frame_id.eq(sink_monitor.frame_id_out),
+            sink_monitor.reset.eq(write_rst),
+
+            # Source-side observations.
+            source_monitor.xfer.eq(self.source.valid & self.source.ready),
+            source_monitor.first.eq(cdc.source.first),
+            source_monitor.last.eq(cdc.source.last),
+            source_monitor.frame_id.eq(cdc.source._frame_id),
+            source_monitor.reset.eq(self.ext_rst_to | ResetSignal(cd_to, allow_reset_less=True)),
         ]
+
+        # Expose the sink/source observations under stable names. Signals without a side prefix
+        # are the same-frame observations on the source (line) side and its synchronized view of
+        # sink acceptance.
+        for prefix, monitor in (("sink", sink_monitor), ("source", source_monitor)):
+            for name in (
+                "frame_active", "frame_start", "frame_end", "frame_complete", "frame_cancel",
+                "frame_state", "frame_id_latched", "frame_words", "frame_word_start",
+                "frame_word_end", "frame_count", "complete_count", "cancel_count", "word_count",
+                "cancelled_words", "complete_frame_id", "complete_word_start", "complete_word_end",
+                "cancel_frame_id", "cancel_word_start", "cancel_word_end",
+            ):
+                setattr(self, f"{prefix}_{name}", getattr(monitor, name))
+
+        # Cross the acceptance and physical-end counts with Gray coding. Both sides can therefore
+        # read how many frames the other side accepted/completed without consuming a stream slot.
+        sink_accept_gray    = Signal(32)
+        sink_complete_gray  = Signal(32)
+        source_end_gray     = Signal(32)
+        source_cancel_gray  = Signal(32)
+        self.comb += [
+            sink_accept_gray.eq(_gray_encode(sink_monitor.frame_count)),
+            sink_complete_gray.eq(_gray_encode(sink_monitor.complete_count)),
+            source_end_gray.eq(_gray_encode(source_monitor.complete_count)),
+            source_cancel_gray.eq(_gray_encode(source_monitor.cancel_count)),
+        ]
+        source_accept_sync   = _LiteEthMACCDCResetlessSync(32)
+        source_complete_sync = _LiteEthMACCDCResetlessSync(32)
+        sink_end_sync        = _LiteEthMACCDCResetlessSync(32)
+        sink_cancel_sync     = _LiteEthMACCDCResetlessSync(32)
+        self.submodules += [
+            ClockDomainsRenamer(cd_to)(source_accept_sync),
+            ClockDomainsRenamer(cd_to)(source_complete_sync),
+            ClockDomainsRenamer(cd_from)(sink_end_sync),
+            ClockDomainsRenamer(cd_from)(sink_cancel_sync),
+        ]
+        self.comb += [
+            source_accept_sync.i.eq(sink_accept_gray),
+            source_complete_sync.i.eq(sink_complete_gray),
+            sink_end_sync.i.eq(source_end_gray),
+            sink_cancel_sync.i.eq(source_cancel_gray),
+        ]
+        source_accept_count   = Signal(32)
+        source_complete_count = Signal(32)
+        sink_end_count        = Signal(32)
+        sink_cancel_count     = Signal(32)
+        self.comb += [
+            source_accept_count.eq(_gray_decode(source_accept_sync.o)),
+            source_complete_count.eq(_gray_decode(source_complete_sync.o)),
+            sink_end_count.eq(_gray_decode(sink_end_sync.o)),
+            sink_cancel_count.eq(_gray_decode(sink_cancel_sync.o)),
+        ]
+
+        self.sink_accepted_count   = sink_monitor.frame_count
+        self.sink_completed_count  = sink_monitor.complete_count
+        self.sink_ended_count      = sink_end_count
+        self.sink_cancelled_count  = sink_monitor.cancel_count
+        self.source_accepted_count = source_accept_count
+        self.source_completed_count = source_monitor.complete_count
+        self.source_ended_count    = source_monitor.complete_count
+        self.source_cancelled_count = source_monitor.cancel_count
+        self.sink_remote_cancelled_count   = sink_cancel_count
+        self.source_remote_accepted_count  = source_accept_count
+        self.source_remote_completed_count = source_complete_count
+        self.sink_in_flight        = Signal(32)
+        self.source_in_flight      = Signal(32)
+        self.comb += [
+            self.sink_in_flight.eq(Mux(sink_monitor.frame_count >= sink_end_count,
+                sink_monitor.frame_count - sink_end_count, 0)),
+            self.source_in_flight.eq(Mux(source_accept_count >= source_monitor.complete_count,
+                source_accept_count - source_monitor.complete_count, 0)),
+        ]
+
+        # Compact aliases for users that care about the line-side frame outcome.
+        self.frame_accept_count    = source_accept_count
+        self.frame_complete_count  = source_monitor.complete_count
+        self.frame_cancel_count    = source_monitor.cancel_count
+        self.frame_in_flight       = self.source_in_flight
 
 # MAC Core -----------------------------------------------------------------------------------------
 

@@ -90,6 +90,17 @@ Inter-frame gap insertion follows this FIFO, immediately before the PHY. A PHY
 with `integrated_ifg_inserter` owns the gap instead. Buffering after gap insertion
 would erase the idle cycles and is therefore invalid.
 
+`LiteEthMACCDC` keeps the stream contract across local resets and also exposes
+frame observations. A sink-side acceptance count records frames handed to the
+CDC, and a source-side end count records frames whose final beat left the CDC.
+Both counts are crossed to the other clock domain with Gray-coded synchronizers,
+so either side can read the accepted and physically-ended totals without
+consuming a stream beat. Reset-less counters and separate last-complete/
+last-cancelled records preserve an earlier complete frame even when a later
+local reset aborts an active frame. Cancellation is only recorded for a frame
+that was actually active at reset; it is never inferred from the previous data
+word or from the `last` value of an adjacent frame.
+
 A PHY that cannot pause mid-frame requires an uninterrupted TX packet. Complete
 packet buffering provides that guarantee up to the configured maximum frame
 size; an upstream cut-through producer must otherwise guarantee the required
