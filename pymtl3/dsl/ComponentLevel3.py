@@ -18,7 +18,7 @@ import linecache
 import sys
 from collections import defaultdict
 
-from pymtl3.datatypes import Bits, is_bitstruct_inst
+from pymtl3.datatypes import Bits, is_bitstruct_class, is_bitstruct_inst
 from pymtl3.extra.pypy import custom_exec
 
 from .ComponentLevel1 import ComponentLevel1
@@ -58,6 +58,19 @@ else:
 def connect( o1, o2 ):
   host, o1_connectable, o2_connectable = _connect_check( o1, o2, internal=False )
   host._connect_dispatch( o1, o2, o1_connectable, o2_connectable )
+
+def _pretty_bitstruct_type( Type ):
+  # Pretty-print a bitstruct type as "Name{field: type, ...}" so that two
+  # different bitstruct types that happen to share the same short name
+  # (and even the same total bitwidth) can still be told apart in error
+  # messages.
+  def _pretty_field_type( t ):
+    if isinstance( t, list ):
+      return "[" + ", ".join( _pretty_field_type(x) for x in t ) + "]"
+    return t.__name__
+  fields = ", ".join( f"{name}: {_pretty_field_type(t)}"
+                      for name, t in Type.__bitstruct_fields__.items() )
+  return f"{Type.__name__}{{{fields}}}"
 
 class ComponentLevel3( ComponentLevel2 ):
 
@@ -235,6 +248,13 @@ class ComponentLevel3( ComponentLevel2 ):
     elif is_bitstruct_inst( o2 ):
       Type2 = type(o2)
       if Type is not Type2:
+        if is_bitstruct_class( Type ):
+          raise InvalidConnectionError( f"Type mismatch when connecting a constant bitstruct to signal {o1}:\n"
+                                        f"- Port side type:  {_pretty_bitstruct_type(Type)}\n"
+                                        f"- Const side type: {_pretty_bitstruct_type(Type2)}\n"
+                                        f"Suggestion: two bitstruct types are different types even if they "
+                                        f"share the same name and/or total bitwidth. Please connect an "
+                                        f"instance of the exact bitstruct type of {o1}." )
         raise InvalidConnectionError( f"We don't support connecting a {Type2} constant bitstruct"
                                       f"to non-bitstruct type {Type}" )
       o2 = Const( Type, o2, s )
@@ -263,6 +283,15 @@ class ComponentLevel3( ComponentLevel2 ):
 
   def _connect_signal_signal( s, o1, o2 ):
     if not (o1._dsl.Type is o2._dsl.Type):
+      Type1, Type2 = o1._dsl.Type, o2._dsl.Type
+      if is_bitstruct_class( Type1 ) and is_bitstruct_class( Type2 ):
+        raise InvalidConnectionError( f"Type mismatch when connecting {o1} <-> {o2}:\n"
+                                      f"- LHS type: {_pretty_bitstruct_type(Type1)}\n"
+                                      f"- RHS type: {_pretty_bitstruct_type(Type2)}\n"
+                                      f"- In class {type(s)}\n"
+                                      f"Suggestion: two bitstruct types are different types even if they "
+                                      f"share the same name and/or total bitwidth. Please make sure both "
+                                      f"sides of the connection are of the exact same bitstruct type." )
       raise InvalidConnectionError( f"Bitwidth mismatch {o1._dsl.Type.__name__} != {o2._dsl.Type.__name__}\n"
                                     f"- In class {type(s)}\n- When connecting {o1} <-> {o2}\n"
                                     f"Suggestion: make sure both sides of connection have matching bitwidth")

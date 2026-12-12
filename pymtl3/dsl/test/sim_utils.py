@@ -13,7 +13,6 @@ from collections import defaultdict
 import py.code
 
 from pymtl3.datatypes import Bits1
-from pymtl3.datatypes.bitstructs import get_bitstruct_inst_all_classes
 from pymtl3.dsl.ComponentLevel1 import ComponentLevel1
 from pymtl3.dsl.ComponentLevel2 import ComponentLevel2
 from pymtl3.dsl.ComponentLevel3 import ComponentLevel3
@@ -79,16 +78,20 @@ def simple_sim_pass( s, seed=0xdeadbeef ):
         _globals = { 's': s }
 
         if isinstance( writer, Const ) and type(writer._dsl.const) is not int:
-          types = get_bitstruct_inst_all_classes( writer._dsl.const )
-
-          for t in types:
-            if t.__name__ in _globals:
-              assert t is _globals[ t.__name__ ], "Cannot handle two subfields with the same struct name but different structs"
-            _globals[ t.__name__ ] = t
+          # Directly close over the const object instead of reconstructing
+          # it from repr. Two nested fields of the const may have different
+          # struct types that happen to share the same short name, and
+          # those types cannot coexist in a single namespace keyed by the
+          # short name. Closing over the object itself preserves the exact
+          # type identity, bitwidth, and value of every (nested) field.
+          _globals['_const'] = writer._dsl.const
+          wstr = '_const'
+        else:
+          wstr = f"{writer!r}"
 
         src = f"""
         def {upblk_name}():
-          _w = {writer!r}
+          _w = {wstr}
           {"; ".join(rstrs)}
         """
         _locals = {}

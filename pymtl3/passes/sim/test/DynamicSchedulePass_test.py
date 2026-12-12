@@ -220,7 +220,7 @@ def test_const_connect_nested_struct_signal_to_struct():
   x.sim_tick()
   assert x.out == SomeMsg2(SomeMsg1(1,2),3)
 
-def test_const_connect_cannot_handle_same_name_nested_struct():
+def test_const_connect_same_name_nested_struct():
 
   class A:
     @bitstruct
@@ -250,13 +250,15 @@ def test_const_connect_cannot_handle_same_name_nested_struct():
 
   x = Top()
   x.elaborate()
-  try:
-    x.apply( GenDAGPass() )
-  except AssertionError as e:
-    print(e)
-    assert str(e).startswith("Cannot handle two subfields with the same struct name but different structs")
-    return
-  raise Exception("Should've thrown AssertionError")
+  x.apply( GenDAGPass() )
+  x.apply( DynamicSchedulePass() )
+  x.apply( PrepareSimPass(print_line_trace=False) )
+  x.sim_reset()
+  x.sim_tick()
+  assert x.out == SomeMsg3(SomeMsg2(A.SomeMsg1(1,2),B.SomeMsg1(3,4)))
+  assert x.out.a == SomeMsg2(A.SomeMsg1(1,2),B.SomeMsg1(3,4))
+  assert x.out.a.a == A.SomeMsg1(1,2)
+  assert x.out.a.b == B.SomeMsg1(3,4)
 
 def test_struct_with_list_field():
 

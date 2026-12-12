@@ -12,7 +12,6 @@ from collections import defaultdict, deque
 from linecache import cache as line_cache
 
 from pymtl3.datatypes import *
-from pymtl3.datatypes.bitstructs import get_bitstruct_inst_all_classes
 from pymtl3.dsl import *
 from pymtl3.dsl.errors import LeftoverPlaceholderError
 from pymtl3.extra.pypy import custom_exec
@@ -168,13 +167,15 @@ class GenDAGPass( BasePass ):
       _globals = {'s': wr_lca }
 
       if isinstance( writer, Const ) and type(writer._dsl.const) is not int:
-        types = get_bitstruct_inst_all_classes( writer._dsl.const )
-
-        for t in types:
-          if t.__name__ in _globals:
-            assert t is _globals[ t.__name__ ], "Cannot handle two subfields with the same struct name but different structs"
-          _globals[ t.__name__ ] = t
-        wstr = repr(writer)
+        # Shunning: directly close over the const object instead of
+        # reconstructing it from repr. Two nested fields of the const may
+        # have different struct types that happen to share the same short
+        # name, and those types cannot coexist in a single namespace keyed
+        # by the short name. Closing over the object itself preserves the
+        # exact type identity, bitwidth, and value of every (nested) field
+        # regardless of how the struct classes are named.
+        _globals['_const'] = writer._dsl.const
+        wstr = '_const'
 
       else:
         wstr = f"s.{repr(writer)[lca_len+1:]}"
