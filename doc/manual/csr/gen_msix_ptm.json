@@ -496,6 +496,60 @@
     "offset": 8,
     "reset": null,
     "size": 64
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Software Mask Status. Bit ``N`` is ``1`` when vector ``N``'s last scanned table entry has its Vector Control Mask bit (word 3, bit 0) set: the host explicitly masked the vector.",
+    "fields": [],
+    "name": "mask_status",
+    "offset": 16,
+    "reset": null,
+    "size": 64
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Address Scope Status. Bit ``N`` is ``1`` when vector ``N``'s last scanned table entry has a non-zero Message Upper Address that this endpoint request path cannot express (address port narrower than 64 bits). The vector stays pending instead of writing to the truncated address. Always ``0`` on a 64-bit address port, where the wide address is sent.",
+    "fields": [],
+    "name": "addr_status",
+    "offset": 24,
+    "reset": null,
+    "size": 64
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Last Blocked Vector. Index of the most recent scanned vector whose message was not issued.",
+    "fields": [],
+    "name": "block_last_vector",
+    "offset": 32,
+    "reset": null,
+    "size": 6
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Last Block Reason. Bit 0: the entry is software-masked (Vector Control Mask). Bit 1: its Message Upper Address is outside the endpoint address scope. The two bits are independent and can both be set.",
+    "fields": [],
+    "name": "block_last_reason",
+    "offset": 36,
+    "reset": null,
+    "size": 2
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Last Blocked Address Lower. Lower 32 bits of the address of the most recent blocked entry, latched from the table.",
+    "fields": [],
+    "name": "block_last_addr_lo",
+    "offset": 40,
+    "reset": null,
+    "size": 32
+   },
+   {
+    "access": "ro",
+    "description": "MSI-X Last Blocked Address Upper. Upper 32 bits of the address of the most recent blocked entry. It is non-zero when a 32-bit endpoint cannot reach the programmed address.",
+    "fields": [],
+    "name": "block_last_addr_hi",
+    "offset": 44,
+    "reset": null,
+    "size": 32
    }
   ],
   "pcie_phy": [

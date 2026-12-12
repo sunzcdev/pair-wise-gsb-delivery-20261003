@@ -211,8 +211,10 @@ otherwise MSI. On 7-Series and CertusPro-NX, the MSI-X table and PBA offsets set
 with `msi_type="msi-x"` place `pcie_msi_table` and `pcie_msi_pba` there, and `add_pcie` stops with
 an error when it cannot ([Interrupt types](#integ-msi)); `csr.csv` shows the result.
 
-An MSI-X vector with a non-zero upper address is treated as masked unless the endpoint has 64-bit
-addresses.
+An MSI-X vector with a non-zero upper address is blocked unless the endpoint has 64-bit addresses.
+Read `pcie_msi_mask_status` and `pcie_msi_addr_status` to separate a software mask from an address
+that the endpoint cannot express; `pcie_msi_block_last_reason` and the `block_last_*` registers
+identify the vector and full address of the most recent blocked send opportunity.
 
 Three PHYs have their own limits. The Gowin GW5A PHY raises an MSI request on the rising edge of
 the request valid, so two MSIs back to back may stall (issue #244). The UltraScale and UltraScale+

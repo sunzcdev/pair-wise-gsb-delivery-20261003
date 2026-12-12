@@ -164,15 +164,48 @@ bits form the Pending Bit Array (PBA), the `pba` register.
 The controller sends one message at a time:
 
 1. It picks the lowest pending interrupt that it has not skipped.
-2. It reads the four table words of its vector.
-3. If the vector is masked, it skips the interrupt and leaves it pending.
+2. It reads the four table words of its vector and latches them for the whole send.
+3. If the entry is blocked (Vector Control Mask bit set, or a non-zero Upper Address that the
+   endpoint cannot express), it records the independent block reasons, skips the interrupt and
+   leaves it pending.
 4. Otherwise it sends a MemWr of one DW, the message data, to the message address, and clears
-   the pending bit.
+   the pending bit when the backend accepts the request.
 
 Once every pending interrupt has been skipped, the controller scans them again, so an interrupt
-unmasked by the host is sent. On an endpoint with 32-bit addresses, a vector with a non-zero upper
-address cannot be reached: the controller handles it as masked instead of writing to a truncated
-address.
+unmasked or corrected by the host is sent. On an endpoint with 32-bit addresses, a vector with a
+non-zero upper address cannot be reached: the controller blocks it with the address-scope reason
+instead of writing to a truncated address.
+
+### MSI-X block-reason diagnostics {#irq-msix-diag}
+
+The PBA only says that a vector is still pending; it cannot tell why no message was sent. The
+`pcie_msi` bank therefore exposes fixed-size diagnostic state next to `pba`:
+
+| Register | Width | Meaning |
+|--------------------------|-------|--------------------------------------------------------------|
+| `mask_status` | `width` | Bit N: the Mask bit of vector N's last scanned entry was set by software. |
+| `addr_status` | `width` | Bit N: vector N's entry had a non-zero Upper Address beyond this endpoint's address width. Always `0` on a 64-bit address port. |
+| `block_last_vector` | 6 | Vector index of the most recent blocked scan. |
+| `block_last_reason` | 2 | Bit 0: software mask; bit 1: address out of scope. The bits are independent and can both be set. |
+| `block_last_addr_lo` / `block_last_addr_hi` | 32 each | Full 64-bit address latched from that blocked entry. |
+
+The two per-vector bitmaps are updated from the entry snapshot the controller actually evaluated
+for a send opportunity, one registered stage after the table words are loaded (at most two clock
+cycles from the last word to the observable state) and without adding a state or a wait to the
+send FSM: consecutive legal messages keep the same cadence. A correction of the entry is picked
+up on the next scan of the vector; the skip/rescan round bounds that wait. The record is a single
+fixed entry rather than an event queue, and the bitmaps have one bit per vector, so polling the
+same status repeatedly neither accumulates pending records nor uses more resources than the vector
+configuration allows.
+
+Software can therefore separate the two cases that look identical in the PBA: a vector whose
+`mask_status` bit is set needs an unmask (Vector Control word bit 0), while one whose
+`addr_status` bit is set needs its Upper Address corrected to fit the endpoint; when both bits are
+set both actions are required. On a design with a 64-bit address port the same high address is a
+legal message and `addr_status` stays clear. While a request waits for a slow backend, the
+latched address and data remain those of the scanned entry, so the address committed on
+acceptance always matches the table entry of that opportunity; a table rewrite during the wait
+does not move the in-flight message.
 
 | Parameter | Default | Meaning |
 |--------------------|---------|-------------------------------------------------|

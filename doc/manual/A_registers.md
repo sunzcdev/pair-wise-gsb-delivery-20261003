@@ -276,6 +276,12 @@ Bank `pcie_msix`.
 |----------------------------|-------------|--------|---------|----------------------------------------|
 | `enable` | `0x0000` | 64 | rw | MSI-X Enable Control. Write bit(s) to ``1`` to enable corresponding MSI-X IRQ(s). Reset `0x0`. |
 | `pba` | `0x0008` | 64 | ro | MSI-X PBA Table. |
+| `mask_status` | `0x0010` | 64 | ro | MSI-X Software Mask Status. Bit ``N`` is ``1`` when vector ``N``'s last scanned table entry has its Vector Control Mask bit (word 3, bit 0) set: the host explicitly masked the vector. |
+| `addr_status` | `0x0018` | 64 | ro | MSI-X Address Scope Status. Bit ``N`` is ``1`` when vector ``N``'s last scanned table entry has a non-zero Message Upper Address that this endpoint request path cannot express (address port narrower than 64 bits). The vector stays pending instead of writing to the truncated address. Always ``0`` on a 64-bit address port, where the wide address is sent. |
+| `block_last_` `vector` | `0x0020` | 6 | ro | MSI-X Last Blocked Vector. Index of the most recent scanned vector whose message was not issued. |
+| `block_last_` `reason` | `0x0024` | 2 | ro | MSI-X Last Block Reason. Bit 0: the entry is software-masked (Vector Control Mask). Bit 1: its Message Upper Address is outside the endpoint address scope. The two bits are independent and can both be set. |
+| `block_last_` `addr_lo` | `0x0028` | 32 | ro | MSI-X Last Blocked Address Lower. Lower 32 bits of the address of the most recent blocked entry, latched from the table. |
+| `block_last_` `addr_hi` | `0x002c` | 32 | ro | MSI-X Last Blocked Address Upper. Upper 32 bits of the address of the most recent blocked entry. It is non-zero when a 32-bit endpoint cannot reach the programmed address. |
 
 ## DMA {#reg-pcie-dma}
 
