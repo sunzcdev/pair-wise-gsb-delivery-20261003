@@ -343,11 +343,14 @@ class FieldActionArray(Sequence):
 
     Parameters
     ----------
-    fields : :class:`list` of (:class:`Field` or :class:`dict` or :class:`list`)
+    fields : :class:`list` of (:class:`Field` or :class:`dict` or :class:`list` or ``None``)
         Register fields. Fields are instantiated according to their type:
           - a :class:`Field` is instantiated as a :class:`FieldAction` (see :meth:`Field.create`);
           - a :class:`dict` is instantiated as a :class:`FieldActionMap`;
-          - a :class:`list` is instantiated as a :class:`FieldArrayMap`.
+          - a :class:`list` is instantiated as a :class:`FieldActionArray`;
+          - ``None`` is a reserved slot. It keeps its position in the array, so that the index
+            of the slots following it is preserved, but no field is instantiated for it and it
+            does not occupy any bit in the register.
 
     Raises
     ------
@@ -355,7 +358,7 @@ class FieldActionArray(Sequence):
         If ``fields`` is not a list, or is empty.
     :exc:`TypeError`
         If ``fields`` has an item that is neither a :class:`Field` object, a dict or a list of
-        :class:`Field` objects.
+        :class:`Field` objects, or ``None``.
     """
     def __init__(self, fields):
         self._fields = []
@@ -370,9 +373,11 @@ class FieldActionArray(Sequence):
                 field = FieldActionMap(item)
             elif isinstance(item, list):
                 field = FieldActionArray(item)
+            elif item is None:
+                field = None
             else:
                 raise TypeError(f"{item!r} must be a Field object or a collection of Field "
-                                f"objects")
+                                f"objects, or None")
 
             self._fields.append(field)
 
@@ -381,8 +386,8 @@ class FieldActionArray(Sequence):
 
         Returns
         -------
-        :class:`FieldAction` or :class:`FieldActionMap` or :class:`FieldActionArray`
-            The field instance associated with ``key``.
+        :class:`FieldAction` or :class:`FieldActionMap` or :class:`FieldActionArray` or ``None``
+            The field instance associated with ``key``, or ``None`` if the slot is reserved.
         """
         return self._fields[key]
 
@@ -404,8 +409,8 @@ class FieldActionArray(Sequence):
         iter(:class:`str`)
             Path of the field. It is prefixed by the name of every nested :class:`FieldActionMap`
             or :class:`FieldActionArray`.
-        :class:`FieldAction`
-            Field instance.
+        :class:`FieldAction` or ``None``
+            Field instance, or ``None`` if the slot is reserved.
         """
         for key, field in enumerate(self._fields):
             if isinstance(field, (FieldActionMap, FieldActionArray)):
@@ -476,7 +481,11 @@ class Register(wiring.Component):
                 items = enumerate(src) if isinstance(src, list) else src.items()
                 dst   = dict()
                 for key, value in items:
-                    if new_value := filter_fields(value):
+                    if value is None and isinstance(src, list):
+                        # A reserved slot is kept in an array, so that the index of the slots
+                        # following it is preserved.
+                        dst[key] = None
+                    elif new_value := filter_fields(value):
                         dst[key] = new_value
                 return list(dst.values()) if isinstance(src, list) else dst
 
@@ -510,6 +519,8 @@ class Register(wiring.Component):
 
         width = 0
         for field_path, field in self:
+            if field is None:
+                continue
             width += Shape.cast(field.port.shape).width
             if field.port.access.readable() and not access.readable():
                 raise ValueError(f"Field {'__'.join(field_path)} is readable, but element access "
@@ -536,8 +547,8 @@ class Register(wiring.Component):
         iter(:class:`str`)
             Path of the field. It is prefixed by the name of every nested :class:`FieldActionMap`
             or :class:`FieldActionArray`.
-        :class:`FieldAction`
-            Field instance.
+        :class:`FieldAction` or ``None``
+            Field instance, or ``None`` if the slot is reserved.
         """
         if isinstance(self.field, FieldAction):
             yield (), self.field
@@ -550,6 +561,9 @@ class Register(wiring.Component):
         field_start = 0
 
         for field_path, field in self:
+            if field is None:
+                continue
+
             field_width = Shape.cast(field.port.shape).width
             field_slice = slice(field_start, field_start + field_width)
 

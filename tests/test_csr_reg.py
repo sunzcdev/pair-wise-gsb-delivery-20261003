@@ -318,6 +318,36 @@ class FieldActionArrayTestCase(unittest.TestCase):
             ((1, "b", 1), field_array[1]["b"][1]),
         ])
 
+    def test_sparse(self):
+        field_array = FieldActionArray([Field(action.RW, unsigned(2)), None,
+                                        Field(action.RW, unsigned(4))])
+        field_rw_u2 = Field(action.RW, unsigned(2)).create()
+        field_rw_u4 = Field(action.RW, unsigned(4)).create()
+        self.assertEqual(len(field_array), 3)
+        self.assertTrue(_compatible_fields(field_array[0], field_rw_u2))
+        self.assertIsNone(field_array[1])
+        self.assertTrue(_compatible_fields(field_array[2], field_rw_u4))
+
+    def test_sparse_dim_2(self):
+        field_array = FieldActionArray([[None, Field(action.RW, unsigned(1))],
+                                        [Field(action.RW, unsigned(1)), None]])
+        field_rw_u1 = Field(action.RW, unsigned(1)).create()
+        self.assertEqual(len(field_array), 2)
+        self.assertIsNone(field_array[0][0])
+        self.assertTrue(_compatible_fields(field_array[0][1], field_rw_u1))
+        self.assertTrue(_compatible_fields(field_array[1][0], field_rw_u1))
+        self.assertIsNone(field_array[1][1])
+
+    def test_sparse_flatten(self):
+        field_array = FieldActionArray([{"a": Field(action.RW, 4)}, None,
+                                        {"a": [Field(action.RW, 1), None]}])
+        self.assertEqual(list(field_array.flatten()), [
+            ((0, "a"), field_array[0]["a"]),
+            ((1,), None),
+            ((2, "a", 0), field_array[2]["a"][0]),
+            ((2, "a", 1), None),
+        ])
+
     def test_wrong_fields(self):
         with self.assertRaisesRegex(TypeError,
                 r"Fields must be provided as a non-empty list, not 'foo'"):
@@ -514,6 +544,96 @@ class RegisterTestCase(unittest.TestCase):
         self.assertEqual(list(reg), [
             ((), reg.f),
         ])
+
+    def test_fields_sparse(self):
+        class FooRegister(Register, access="rw"):
+            pass
+
+        reg = FooRegister({"lane": [Field(action.RW, unsigned(3)), None,
+                                    Field(action.RW, unsigned(5))]})
+
+        field_rw_u3 = Field(action.RW, unsigned(3)).create()
+        field_rw_u5 = Field(action.RW, unsigned(5)).create()
+
+        self.assertTrue(_compatible_fields(reg.f.lane[0], field_rw_u3))
+        self.assertIsNone(reg.f.lane[1])
+        self.assertTrue(_compatible_fields(reg.f.lane[2], field_rw_u5))
+
+        self.assertEqual(reg.element.access, Element.Access.RW)
+        self.assertEqual(reg.element.width, 8)
+
+    def test_annotations_sparse(self):
+        class FooRegister(Register, access="rw"):
+            lane: [Field(action.RW, unsigned(3)), None, Field(action.RW, unsigned(5))]
+
+        reg = FooRegister()
+
+        field_rw_u3 = Field(action.RW, unsigned(3)).create()
+        field_rw_u5 = Field(action.RW, unsigned(5)).create()
+
+        self.assertTrue(_compatible_fields(reg.f.lane[0], field_rw_u3))
+        self.assertIsNone(reg.f.lane[1])
+        self.assertTrue(_compatible_fields(reg.f.lane[2], field_rw_u5))
+
+        self.assertEqual(reg.element.access, Element.Access.RW)
+        self.assertEqual(reg.element.width, 8)
+
+    def test_iter_sparse(self):
+        reg = Register({"lane": [Field(action.RW, unsigned(3)), None,
+                                 Field(action.RW, unsigned(5))]}, access="rw")
+        self.assertEqual(list(reg), [
+            (("lane", 0), reg.f.lane[0]),
+            (("lane", 1), None),
+            (("lane", 2), reg.f.lane[2]),
+        ])
+
+    def test_sim_sparse(self):
+        dut = Register({"lane": [Field(action.RW, unsigned(3), init=0b101), None,
+                                 Field(action.RW, unsigned(5), init=0b10010)]}, access="rw")
+
+        async def testbench(ctx):
+            # Check init values:
+
+            self.assertEqual(ctx.get(dut.f.lane[0].data), 0b101)
+            self.assertEqual(ctx.get(dut.f.lane[2].data), 0b10010)
+
+            # The reserved slot occupies no bit; read data is the concatenation of the
+            # hardware fields:
+
+            self.assertEqual(ctx.get(dut.element.r_data), 0b10010_101)
+
+            # Initiator read:
+
+            ctx.set(dut.element.r_stb, 1)
+
+            self.assertEqual(ctx.get(dut.f.lane[0].port.r_stb), 1)
+            self.assertEqual(ctx.get(dut.f.lane[2].port.r_stb), 1)
+
+            ctx.set(dut.element.r_stb, 0)
+
+            # Initiator write across the reserved slot; each field only receives its
+            # own data:
+
+            ctx.set(dut.element.w_data, 0b01110_010)
+            ctx.set(dut.element.w_stb, 1)
+
+            self.assertEqual(ctx.get(dut.f.lane[0].port.w_stb), 1)
+            self.assertEqual(ctx.get(dut.f.lane[2].port.w_stb), 1)
+            self.assertEqual(ctx.get(dut.f.lane[0].port.w_data), 0b010)
+            self.assertEqual(ctx.get(dut.f.lane[2].port.w_data), 0b01110)
+
+            await ctx.tick()
+            ctx.set(dut.element.w_stb, 0)
+
+            self.assertEqual(ctx.get(dut.f.lane[0].data), 0b010)
+            self.assertEqual(ctx.get(dut.f.lane[2].data), 0b01110)
+            self.assertEqual(ctx.get(dut.element.r_data), 0b01110_010)
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        with sim.write_vcd(vcd_file="test.vcd"):
+            sim.run()
 
     def test_sim(self):
         class FooRegister(Register, access="rw"):
@@ -1051,6 +1171,67 @@ class BridgeTestCase(unittest.TestCase):
             ctx.set(dut.bus.w_stb, 0)
             await ctx.tick()
             self.assertEqual(ctx.get(reg_rw_16.f.a.data), 0xddcc)
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        with sim.write_vcd(vcd_file="test.vcd"):
+            sim.run()
+
+    def test_sim_sparse(self):
+        class SparseRegister(Register, access="rw"):
+            def __init__(self):
+                super().__init__({"lane": [Field(action.RW, unsigned(7), init=0x25), None,
+                                           Field(action.RW, unsigned(9), init=0xb5)]})
+
+        regs = Builder(addr_width=16, data_width=8)
+        reg_sparse = regs.add("reg_sparse", SparseRegister())
+
+        dut = Bridge(regs.as_memory_map())
+
+        async def testbench(ctx):
+            # The 16-bit register spans two 8-bit bus words; the reserved slot keeps
+            # its position without shifting the layout:
+
+            ctx.set(dut.bus.addr, 0)
+            ctx.set(dut.bus.r_stb, 1)
+            await ctx.tick()
+            self.assertEqual(ctx.get(dut.bus.r_data), 0xa5)
+            ctx.set(dut.bus.addr, 1)
+            await ctx.tick()
+            self.assertEqual(ctx.get(dut.bus.r_data), 0x5a)
+            ctx.set(dut.bus.r_stb, 0)
+            await ctx.tick()
+
+            # A write spanning the reserved slot; each field only receives its own data:
+
+            ctx.set(dut.bus.addr, 0)
+            ctx.set(dut.bus.w_data, 0xcc)
+            ctx.set(dut.bus.w_stb, 1)
+            await ctx.tick()
+            self.assertEqual(ctx.get(reg_sparse.f.lane[0].port.w_stb), 0)
+            self.assertEqual(ctx.get(reg_sparse.f.lane[2].port.w_stb), 0)
+            ctx.set(dut.bus.addr, 1)
+            ctx.set(dut.bus.w_data, 0xdd)
+            await ctx.tick()
+            self.assertEqual(ctx.get(reg_sparse.f.lane[0].port.w_stb), 1)
+            self.assertEqual(ctx.get(reg_sparse.f.lane[2].port.w_stb), 1)
+            self.assertEqual(ctx.get(reg_sparse.f.lane[0].port.w_data), 0x4c)
+            self.assertEqual(ctx.get(reg_sparse.f.lane[2].port.w_data), 0x1bb)
+            ctx.set(dut.bus.w_stb, 0)
+            await ctx.tick()
+
+            self.assertEqual(ctx.get(reg_sparse.f.lane[0].data), 0x4c)
+            self.assertEqual(ctx.get(reg_sparse.f.lane[2].data), 0x1bb)
+
+            ctx.set(dut.bus.addr, 0)
+            ctx.set(dut.bus.r_stb, 1)
+            await ctx.tick()
+            self.assertEqual(ctx.get(dut.bus.r_data), 0xcc)
+            ctx.set(dut.bus.addr, 1)
+            await ctx.tick()
+            self.assertEqual(ctx.get(dut.bus.r_data), 0xdd)
+            ctx.set(dut.bus.r_stb, 0)
 
         sim = Simulator(dut)
         sim.add_clock(1e-6)
