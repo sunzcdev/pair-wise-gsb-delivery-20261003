@@ -1,0 +1,25 @@
+addrmap top {
+    default regwidth = 32;
+    default accesswidth = 32;
+    default sw = rw;
+    default hw = r;
+
+    // Two rows by three columns.  The declared stride is 32 bytes while each
+    // member is only a 32-bit register, so the six concrete members land at
+    // 0x20, 0x40, 0x60 (row 0) and 0x80, 0xA0, 0xC0 (row 1), leaving
+    // explicit unallocated slots - including the cross-row slot at 0x64..0x7F.
+    reg {
+        field {
+            sw = rw;
+            hw = r;
+        } payload[31:0] = 32'h0000_0000;
+    } sparse_reg[2][3] @ 0x20 += 32;
+
+    // Independent object after the complete sparse array footprint (0x100).
+    reg {
+        field {
+            sw = rw;
+            hw = r;
+        } flag[31:0] = 32'h0000_0000;
+    } after_reg @ 0x100;
+};

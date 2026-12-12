@@ -132,6 +132,13 @@ module {{ds.module_name}}
     {%- endif %}
     end
 
+{%- if ds.address_terminal_tuple %}
+    //--------------------------------------------------------------------------
+    // Sparse array terminal tuple and published-result snapshot
+    //--------------------------------------------------------------------------
+    {{address_terminal.get_implementation()|indent}}
+{%- endif %}
+
 {%- if ds.has_external_addressable %}
     logic external_wr_ack;
     logic external_rd_ack;

@@ -6,6 +6,7 @@ import jinja2 as jj
 from systemrdl.node import AddrmapNode, RootNode
 
 from .addr_decode import AddressDecode
+from .address_terminal import AddressTerminalMap
 from .field_logic import FieldLogic
 from .dereferencer import Dereferencer
 from .readback import Readback
@@ -30,6 +31,7 @@ class RegblockExporter:
     hwif: Hwif
     cpuif: CpuifBase
     address_decode: AddressDecode
+    address_terminal: AddressTerminalMap
     field_logic: FieldLogic
     readback: Readback
     write_buffering: WriteBuffering
@@ -127,6 +129,14 @@ class RegblockExporter:
             If overriden to True: If an illegal access is performed to a read-only or write-only
             register, the CPUIF response signal shows an error. For example: APB.PSLVERR = 1'b1,
             AXI4LITE.*RESP = 2'b10.
+        address_terminal_tuple: bool
+            By default, generate a compact internal ``address_terminal`` tuple that reports the
+            concrete array indices (row/column), the actual relative offset, the gap class and
+            the software access qualification for the address currently presented, along with a
+            ``terminal_published`` snapshot of the most recently accepted result. The decoder is
+            comparator-only and scales with the number of real members, not the logical address
+            capacity. The CPU bus protocol and transfer throughput are unchanged. Set to False
+            to omit this observability logic.
         """
         # If it is the root node, skip to top addrmap
         if isinstance(node, RootNode):
@@ -165,6 +175,10 @@ class RegblockExporter:
         # Validate that there are no unsupported constructs
         DesignValidator(self).do_validate()
 
+        # Build the compact terminal map after validation so that invalid
+        # designs fail with the validator's diagnostic first.
+        self.address_terminal = AddressTerminalMap(self)
+
         # Build Jinja template context
         context = {
             "cpuif": self.cpuif,
@@ -177,6 +191,7 @@ class RegblockExporter:
             "get_resetsignal": self.dereferencer.get_resetsignal,
             "default_resetsignal_name": self.dereferencer.default_resetsignal_name,
             "address_decode": self.address_decode,
+            "address_terminal": self.address_terminal,
             "field_logic": self.field_logic,
             "readback_implementation": self.readback.get_implementation(),
             "ext_write_acks": ext_write_acks,
@@ -278,6 +293,9 @@ class DesignState:
         # Generating a cpuif error
         self.err_if_bad_addr = kwargs.pop("err_if_bad_addr", False) # type: bool
         self.err_if_bad_rw = kwargs.pop("err_if_bad_rw", False) # type: bool
+
+        # Compact sparse-array terminal tuple observability
+        self.address_terminal_tuple = kwargs.pop("address_terminal_tuple", True) # type: bool
 
         #------------------------
         # Info about the design
