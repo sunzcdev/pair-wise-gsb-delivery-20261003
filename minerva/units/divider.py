@@ -14,6 +14,7 @@ class Divider(wiring.Component):
     x_src2:   In(32)
     x_valid:  In(1)
     x_ready:  In(1)
+    m_kill:   In(1)
     m_result: Out(32)
     m_busy:   Out(1)
 
@@ -69,7 +70,8 @@ class Divider(wiring.Component):
                             quotient.eq(-1),
                             remainder.eq(self.x_src1)
                         ]
-                    with m.Elif(x_signed & (self.x_src1 == -2**31) & (self.x_src2 == -1)):
+                    with m.Elif(x_signed & (self.x_src1 == 0x80000000) &
+                                (self.x_src2 == 0xffffffff)):
                         # Signed overflow
                         m.d.sync += [
                             quotient.eq(self.x_src1),
@@ -91,7 +93,14 @@ class Divider(wiring.Component):
 
             with m.State("DIVIDE"):
                 m.d.comb += self.m_busy.eq(1)
-                with m.If(timer != 0):
+                with m.If(self.m_kill):
+                    # The instruction that started this division was killed
+                    # (e.g. by a trap). Abort the division and release the
+                    # unit; the partial state below must never complete
+                    # architecturally. It is overwritten by the next
+                    # accepted operation.
+                    m.next = "IDLE"
+                with m.Elif(timer != 0):
                     m.d.sync += timer.eq(timer - 1)
                     m.d.comb += difference.eq(Cat(quotient[31], remainder) - divisor)
                     with m.If(difference[32]):
@@ -122,6 +131,7 @@ class DummyDivider(wiring.Component):
     x_src2:   In(32)
     x_valid:  In(1)
     x_ready:  In(1)
+    m_kill:   In(1)
     m_result: Out(32)
     m_busy:   Out(1)
 

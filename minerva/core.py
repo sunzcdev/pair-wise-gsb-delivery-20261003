@@ -414,6 +414,11 @@ class Minerva(wiring.Component):
                 self._divider.x_src2 .eq(x_src2),
                 self._divider.x_valid.eq(self._x.valid),
                 self._divider.x_ready.eq(self._x.ready),
+                # A division in flight occupies the M stage. If that
+                # instruction is discarded (trap), cancel the division so
+                # its partial state never completes architecturally and the
+                # unit is released for the next operation.
+                self._divider.m_kill .eq(self._exception.m_trap & self._m.valid),
             ]
 
             self._m.stall_on(self._divider.m_busy)
