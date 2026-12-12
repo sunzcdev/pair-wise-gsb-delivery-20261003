@@ -153,7 +153,8 @@ The data of the status of a pure write is not cleared: it repeats the last bytes
 #define I2C_RX_READY  (1 << CSR_I2C_MASTER_STATUS_RX_READY_OFFSET)
 #define I2C_NACK      (1 << CSR_I2C_MASTER_STATUS_NACK_OFFSET)
 #define I2C_BUS_ERROR (1 << CSR_I2C_MASTER_STATUS_BUS_ERROR_OFFSET)
-#define I2C_MORE      5 /* Length of a chunk followed by another one. */
+#define I2C_RX_MORE   (1 << CSR_I2C_MASTER_STATUS_RX_UNFINISHED_OFFSET)
+#define I2C_MORE      5 /* len_tx marker: four bytes now and another TX element follows. */
 
 /* speed: 0 = 100 kHz, 1 = 400 kHz, 2 = 1 MHz. */
 void i2c_init(int speed)
@@ -165,11 +166,9 @@ void i2c_init(int speed)
     i2c_master_active_write(1);
 }
 
-/* One element; returns the status, stores the returned bytes in *rx. */
-static uint32_t i2c_element(uint8_t addr, uint32_t data, int len_tx, int len_rx,
-                            int recover, uint32_t *rx)
+/* Write addr/settings and push one element with the data word (no status read). */
+static void i2c_push(uint8_t addr, uint32_t data, int len_tx, int len_rx, int recover)
 {
-    uint32_t status;
     i2c_master_addr_write(addr);
     i2c_master_settings_write(
         (len_tx  << CSR_I2C_MASTER_SETTINGS_LEN_TX_OFFSET) |
@@ -177,10 +176,16 @@ static uint32_t i2c_element(uint8_t addr, uint32_t data, int len_tx, int len_rx,
         (recover << CSR_I2C_MASTER_SETTINGS_RECOVER_OFFSET));
     while (!(i2c_master_status_read() & I2C_TX_READY));
     i2c_master_rxtx_write(data);
+}
+
+/* Pop the head RX status record; *word is the 32-bit data word of the record. */
+static uint32_t i2c_rx_pop(uint32_t *word)
+{
+    uint32_t status;
     do {
         status = i2c_master_status_read();
     } while (!(status & I2C_RX_READY));
-    *rx = i2c_master_rxtx_read();            /* Pops the status element. */
+    *word = i2c_master_rxtx_read();          /* Read pops the RX FIFO element. */
     return status;
 }
 
@@ -194,37 +199,69 @@ static int i2c_check(uint32_t status)
     return 0;
 }
 
-/* Write wlen bytes, then read rlen bytes, in one transaction (any length). */
+/* Drain all records of the element just pushed for an rlen-byte read. The PHY emits one
+   record per complete 4-byte word (rx_unfinished set) and a terminal record carrying the
+   1..4 remaining bytes in the low lanes; the bytes stay in wire order. */
+static int i2c_rx_drain(uint8_t *rbuf, int rlen)
+{
+    int got = 0;
+    while (got < rlen) {
+        uint32_t word;
+        uint32_t status = i2c_rx_pop(&word);
+        int ret = i2c_check(status);
+        if (ret)
+            return ret;
+        int n = rlen - got;
+        if (n > 4)
+            n = 4;
+        for (int i = 0; i < n; i++)
+            rbuf[got + i] = (word >> (8 * (n - 1 - i))) & 0xff;
+        got += n;
+        if (!(status & I2C_RX_MORE))
+            break;                          /* Terminal record of the transaction. */
+    }
+    return 0;
+}
+
+/* Write wlen prefix bytes, then read rlen bytes in one combined access (any length up to
+   255). A prefix of at most four bytes is one element carrying the full len_rx, so a
+   two-byte register pointer plus a long sample read is a single wire transaction with a
+   repeated START. Writes longer than four bytes keep the legacy TX chunk hand-off. */
 int i2c_xfer(uint8_t addr, const uint8_t *wbuf, int wlen, uint8_t *rbuf, int rlen)
 {
-    uint32_t data;
-    int i, n, len_tx, len_rx, ret;
-
-    /* Write chunks; the last one also carries the first read length. */
-    do {
-        n = wlen > 4 ? 4 : wlen;
-        data = 0;
+    int off = 0;
+    while (off < wlen) {
+        int n = wlen - off;
+        int i;
+        uint32_t data = 0;
+        if (n > 4)
+            n = 4;
         for (i = 0; i < n; i++)
-            data = (data << 8) | *wbuf++;    /* First byte most significant. */
-        wlen  -= n;
-        len_tx = wlen ? I2C_MORE : n;
-        len_rx = wlen ? 0 : (rlen > 4 ? I2C_MORE : rlen);
-        ret = i2c_check(i2c_element(addr, data, len_tx, len_rx, 0, &data));
+            data = (data << 8) | wbuf[off + i];    /* First byte most significant. */
+        off += n;
+        int last_write = (off == wlen);
+        /* A non-final 4-byte TX chunk uses the >4 marker so the PHY parks for the next
+           element; the last prefix element carries the full read length. */
+        int len_tx = last_write ? n : I2C_MORE;
+        int len_rx = (last_write && rlen > 0) ? rlen : 0;
+        i2c_push(addr, data, len_tx, len_rx, 0);
+        if (last_write && rlen > 0)
+            return i2c_rx_drain(rbuf, rlen);
+        uint32_t word;
+        int ret = i2c_check(i2c_rx_pop(&word));  /* TX chunk/completion status. */
         if (ret)
             return ret;
-    } while (wlen);
-
-    /* Read chunks: data holds up to 4 bytes, first byte most significant. */
-    while (rlen) {
-        n = rlen > 4 ? 4 : rlen;
-        for (i = 0; i < n; i++)
-            *rbuf++ = data >> (8*(n - 1 - i));
-        rlen -= n;
-        if (!rlen)
-            break;
-        ret = i2c_check(i2c_element(addr, 0, 0, rlen > 4 ? I2C_MORE : rlen, 0, &data));
-        if (ret)
-            return ret;
+    }
+    if (rlen > 0) {
+        /* Pure read (no prefix): one element with the full length. */
+        i2c_push(addr, 0, 0, rlen, 0);
+        return i2c_rx_drain(rbuf, rlen);
+    }
+    if (wlen == 0) {
+        /* Address probe: the rxtx write is what starts the zero-length element. */
+        i2c_push(addr, 0, 0, 0, 0);
+        uint32_t word;
+        return i2c_check(i2c_rx_pop(&word));
     }
     return 0;
 }
@@ -247,6 +284,14 @@ int i2c_read_regs(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
     return i2c_xfer(addr, &reg, 1, buf, len);
 }
 
+/* Two-byte (16-bit) register pointer, then a long sample read: the two prefix bytes and the
+   whole read are one combined access with a repeated START and streamed 4-byte records. */
+int i2c_read_regs16(uint8_t addr, uint16_t reg, uint8_t *buf, int len)
+{
+    uint8_t prefix[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
+    return i2c_xfer(addr, prefix, 2, buf, len);
+}
+
 /* START, 10 clocks with SDA released, repeated START, STOP; 0 when the bus is free again. */
 int i2c_recover(void)
 {
@@ -264,8 +309,9 @@ repeated START, P a STOP.
 | `i2c_probe` | `len_tx` 0, `len_rx` 0 | S, `0x50` W, P |
 | `i2c_write_reg`, 1 value | `len_tx` 2 | S, `0x50` W, `0x10`, value, P |
 | `i2c_read_regs`, 2 bytes | `len_tx` 1, `len_rx` 2 | S, `0x50` W, `0x10`, Sr, `0x50` R, 2 bytes, P |
-| `i2c_xfer`, write 6 | `len_tx` 5, then 2 | S, `0x50` W, 6 bytes, P |
-| `i2c_xfer`, write 1, read 9 | `len_tx` 1 with `len_rx` 5, then `len_rx` 5, then 1 | S, `0x50` W, 1 byte, Sr, `0x50` R, 9 bytes, P |
+| `i2c_xfer`, write 6 | `len_tx` 5, then 2 (TX chunks) | S, `0x50` W, 6 bytes, P |
+| `i2c_read_regs`, read 9 | `len_tx` 1 with `len_rx` 9 (one element, 3 records) | S, `0x50` W, 1 byte, Sr, `0x50` R, 9 bytes, P |
+| `i2c_read_regs16`, read 9 | `len_tx` 2 with `len_rx` 9 (two prefix bytes, 3 records) | S, `0x50` W, 2 bytes, Sr, `0x50` R, 9 bytes, P |
 | `i2c_xfer`, read 3 | `len_rx` 3 | S, `0x50` R, 3 bytes, P |
 | `i2c_recover` | `recover` 1 | S, 10 clocks, Sr, P |
 
@@ -280,10 +326,10 @@ void i2c_scan(void)
 }
 ```
 
-These functions compile against the `csr.h` of [Getting started](#gs-soc). The same chunking is
-exercised by `test_write_over_4_bytes`, `test_read_over_4_bytes` and
-`test_master_registers_write_then_read` of `test/test_target.py`
-([Simulation and tests](#simulation)).
+These functions compile against the `csr.h` of [Getting started](#gs-soc). The streaming read
+contract and its attribution are exercised by `test/test_multibyte_combined.py`, the updated
+`test_read_over_4_bytes` and `test_master_registers_write_then_read` of `test/test_target.py`,
+and the CDC case of `test/test_clock_domain.py` ([Simulation and tests](#simulation)).
 
 ### Error handling {#integ-errors}
 

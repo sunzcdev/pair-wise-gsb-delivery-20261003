@@ -14,7 +14,7 @@ therefore runs the real PHY and plays the bus around it, cycle by cycle, from Py
 | Level | What runs | Bus side |
 |----------------|-------------------------------------------------------|---------------------------------|
 | PHY, faults | `LiteI2CPHYCore` with split pads (`test_phy.py`) | Pads generator per test |
-| PHY and core, transactions | `LiteI2CPHYCore`, or `LiteI2C` with its register master (`test_target.py`, `test_clock_domain.py`) | `I2CTarget`, a register-pointer target on a wired-AND bus |
+| PHY and core, transactions | `LiteI2CPHYCore`, or `LiteI2C` with its register master (`test_target.py`, `test_clock_domain.py`, `test_multibyte_combined.py`) | `I2CTarget`, a register-pointer target on a wired-AND bus |
 | Clock generator | `LiteI2CClkGen` divider per speed mode (`test_clkgen.py`) | None |
 | Elaboration | A LiteX-Boards target with LiteI2C, no toolchain | None |
 | Hardware | A board, not in CI | Real devices and pull-ups |
@@ -37,7 +37,7 @@ python3 -m pytest -v
 python3 -m pytest -v test/test_phy.py -k recovery
 ```
 
-The suite has 35 tests and runs in under a minute. [Getting started](#getting-started) shows a run.
+The suite has 45 tests and runs in about a minute on an ordinary workstation. [Getting started](#getting-started) shows a run.
 
 ## The test benches {#sim-bench}
 
@@ -75,7 +75,8 @@ transactions run at both levels.
 | Arbitration loss | 3 | SDA low while released during the address: `nack` and `bus_error`; SDA and SCL no longer driven after the loss |
 | Master | 1 | `bus_error` field at bit 9 of `master_status` |
 | Transactions with a target | 8 | Probe, address NACK, write, read, write-then-read with repeated START, writes and reads over 4 bytes, read with an 80-cycle stretch: bus events and status data |
-| Register master | 1 | The same chunked write and write-then-read through the `LiteI2C` registers |
+| Register master | 1 | The chunked write and the streaming write-then-read through the `LiteI2C` registers |
+| Combined long read | 10 | Two-byte prefix + 7-byte read followed by a short read with strict wire-event and record attribution; lengths 1–16 (under four, four, multiples of four); CSR drain at FIFO depths 1/2/8; mid-stream pause with the front word still readable; queued requests; address and prefix-byte NACK; clock stretching; a withheld remainder; repeated runs |
 | Clock domain | 1 | `clock_domain="i2c"`: transfers through the asynchronous FIFOs, SCL period from the i2c clock |
 | Speed modes | 2 | Divider of modes 0, 1 and 2; mode 3 decoded as Standard-mode |
 | Bus timing | 5 | START hold, repeated START and STOP setup, SCL low and high, bus free and data setup times against the UM10204 minimums, in the three speed modes and with clock stretching |

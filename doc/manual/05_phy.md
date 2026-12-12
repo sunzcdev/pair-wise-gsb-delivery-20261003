@@ -112,7 +112,7 @@ and the speed, or enable the pull-ups of the FPGA pins in the platform file for 
 
 ## State machine {#phy-fsm}
 
-The PHY is one state machine of 35 states. The figure below groups them by role; the
+The PHY is one state machine of 34 states. The figure below groups them by role; the
 table after it maps the groups to the states of the code.
 
 ![PHY state machine by group. Follow a write-then-read: START, the address with W, the written
@@ -128,15 +128,18 @@ return of the status element to idle.](phy_fsm.svg)
 | Write chunk | `TX-PRE-WAIT`, `TX-WAIT-SEND-STATUS`, `TX-WAIT` | Status, SCL held low |
 | Repeated START | `REPEATED-START-1`, `REPEATED-START-2`, `REPEATED-START-SETUP` | Release SDA, setup time, then a new START |
 | Read | `PRE-RX`, `RX`, `RX-PRE-ACK`, `RX-ACK`, `RX-NACK` | Bytes in, ACK or final NACK |
-| Read chunk | `RX-WAIT-SEND-STATUS`, `RX-WAIT` | Status with data, SCL held low |
+| Read word record | `RX-WORD` | Intermediate 4-byte record with `rx_unfinished`; holds SCL (phase freeze) while the RX stream applies back-pressure, then continues the same transaction |
 | STOP | `STOP-PRE`, `STOP`, `STOP-SETUP`, `XFER-END-SETTLE`, `XFER-END-WAIT-BUS` | STOP with its setup time, wait for release |
-| End | `XFER-END`, `SEND-STATUS-DATA`, `BUS-FREE` | Status element, bus-free time |
+| End | `XFER-END`, `SEND-STATUS-DATA`, `BUS-FREE` | Terminal status element (unfinished flags clear), bus-free time |
 | Errors | `NACK-ERROR`, `ARBITRATION-LOST` | NACK seen: go to STOP; arbitration lost: release the bus, no STOP |
 | Recovery | `RECOVER-1`, `RECOVER-2` | 10 clocks, repeated START, then STOP |
 
-The PHY accepts the element at the end of the transaction, or at the end of a 4-byte chunk. A
-user stream therefore holds the element valid until the PHY has finished with it. The status
-element follows at once.
+The PHY accepts (pops) an element at the end of the transaction, or at the end of a 4-byte
+**TX** chunk when the legacy write-chunk hand-off is used. Intermediate RX word records do not
+pop the element: one element describes the whole read and its records all belong to it. A user
+stream therefore holds the element valid until the PHY has finished with it. The terminal status
+element follows at the end; intermediate RX records and TX chunk records are emitted earlier as
+their words/chunks complete.
 
 After the STOP, the PHY waits for both lines to read high, for at most one SCL period, or 25 ms
 when SCL stays low (the stretch timeout). This absorbs the rise time of the pull-ups and the

@@ -50,8 +50,8 @@ Fields of `master_settings`:
 
 | Field | Bits | Description |
 |------------------------|---------|------------------------------------------------------|
-| `len_tx` | 2:0 | I2C tx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be transmitted. |
-| `len_rx` | 10:8 | I2C rx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be received. |
+| `len_tx` | 7:0 | I2C tx Xfer length (in bytes) of this element (0..255). Up to 4 bytes are carried by rxtx; values greater than 4 use the legacy 4-byte chunk hand-off through another element. |
+| `len_rx` | 15:8 | I2C rx Xfer length (in bytes) of this element (0..255). The PHY streams one status record per completed 4-byte word (rx_unfinished set) and a final record for the remainder (rx_unfinished clear), all within one wire transaction. |
 | `recover` | 16 | I2C recover bus. If set, the I2C bus will be recovered. |
 
 Fields of `master_status`:
@@ -62,5 +62,5 @@ Fields of `master_status`:
 | `rx_ready` | 1 | RX FIFO is not empty. |
 | `nack` | 8 | Transfer not acknowledged (address or data NACK), also set with bus_error. |
 | `bus_error` | 9 | I2C bus error on transfer. |
-| `tx_unfinished` | 16 | Another tx transfer is expected. |
-| `rx_unfinished` | 17 | Another rx transfer is expected. |
+| `tx_unfinished` | 16 | A 4-byte TX chunk record was returned; another TX element is expected. |
+| `rx_unfinished` | 17 | Intermediate RX word record (4 bytes); more records of the same accepted transaction follow, ending with a record where this bit is clear. |

@@ -44,13 +44,13 @@ The run ends with every test passed:
 ```console
 $ python3 -m pytest -v
 [...]
-collecting ... collected 35 items
+collecting ... collected 45 items
 
 test/test_clkgen.py::TestLiteI2CClkGen::test_reserved_speed_mode_uses_standard_mode PASSED [  2%]
 [...]
 test/test_timing.py::TestLiteI2CTiming::test_standard_mode_timings_with_clock_stretching PASSED [100%]
 
-=================== 35 passed, 43 subtests passed in 49.88s ====================
+=================== 45 passed, 56 subtests passed in 67.20s ===================
 ```
 
 A failure at import time means that Migen or LiteX is missing or too old for the checkout: update
@@ -172,6 +172,7 @@ def target(addr=0x50):
 # Register offsets in 32-bit words, as in csr.csv (byte offset / 4).
 SPEED_MODE, ACTIVE, SETTINGS, ADDR, RXTX, STATUS = range(6)
 TX_READY, RX_READY = 1 << 0, 1 << 1
+RX_MORE = 1 << 17
 
 def read(adr):
     yield dut.bus.adr.eq(adr)
@@ -207,8 +208,15 @@ def software():
     yield from chunk(0x50, 0x10aabbcc, 5, 0)                # 4 bytes, more follows.
     yield from chunk(0x50, 0xddee, 2, 0)                    # Last 2 bytes.
     log("master: write 0x10 (pointer), read 5 bytes")
-    yield from chunk(0x50, 0x10, 1, 5)                      # Pointer, 4 bytes read, more follow.
-    yield from chunk(0x50, 0, 0, 1)                         # Last byte.
+    # One element carries the pointer and the full read length; chunk() pops the first
+    # 4-byte record (rx_unfinished set). Drain the remaining records of the same access.
+    yield from chunk(0x50, 0x10, 1, 5)                      # Pointer + len_rx 5.
+    while True:
+        status = yield from wait_status(RX_READY)
+        data   = yield from read(RXTX)
+        log(f"master: status 0x{status:05x}, rxtx 0x{data:08x}")
+        if not (status & RX_MORE):
+            break
     yield from dut.bus.write(ACTIVE, 0)
     for _ in range(100):
         yield
@@ -259,10 +267,10 @@ $ python3 i2c_sim.py
    1438.8 us  target: read 0xbb, ACK
    1531.0 us  target: read 0xcc, ACK
    1623.2 us  target: read 0xdd, ACK
-   1632.2 us  master: status 0x20003, rxtx 0xaabbccdd
-   1723.5 us  target: read 0xee, NACK
-   1741.2 us  target: STOP
-   1743.5 us  master: status 0x00003, rxtx 0x000000ee
+   1632.2 us  master: status 0x20002, rxtx 0xaabbccdd
+   1715.8 us  target: read 0xee, NACK
+   1733.5 us  target: STOP
+   1735.8 us  master: status 0x00003, rxtx 0x000000ee
 ```
 
 Read the output by blocks. The probe of `0x50` returns status `0x00003`: `tx_ready` and
@@ -278,9 +286,13 @@ without a new START. Bytes follow each other every 92.25 µs, nine SCL periods o
 time the software takes to read the status element and push the next element, while the PHY
 holds SCL low.
 
-The write-then-read sends the pointer `0x10`, then a repeated START and the address with R. The
-first status element returns 4 bytes, `0xaabbccdd`, with `rx_unfinished` (bit 17) set; the second
-returns the last byte, `0xee`, which the PHY NACKs before the STOP.
+The write-then-read sends the pointer `0x10`, then a repeated START and the address with R.
+The single element with `len_rx = 5` streams two records of the same access: the first status
+returns 4 bytes, `0xaabbccdd`, with `rx_unfinished` (bit 17) set and reads `0x20002` (the
+element is still in flight, so `tx_ready` is not set yet); after the record is popped the PHY
+continues with the last byte `0xee`, which it NACKs before the STOP, and the terminal record
+returns `0x000000ee` with `rx_unfinished` clear and status `0x00003`. The drain loop in the
+script is the same loop firmware uses for any longer read.
 
 To try other cases, edit the end of `software()`: another address, other lengths, or a speed of
 1 or 2. The behavioural target is the place to add a misbehaving device, such as one that holds

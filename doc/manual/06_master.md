@@ -39,15 +39,15 @@ the status element of [Architecture](#arch-element).
 
 | Register | Field | Bits | Meaning |
 |-------------|---------------------|------:|-------------------------------------------------|
-| `settings` | `len_tx` | 2:0 | Bytes to write, 5 to 7: 4 bytes and more to come |
-| | `len_rx` | 10:8 | Bytes to read, 5 to 7: 4 bytes and more to come |
+| `settings` | `len_tx` | 7:0 | Bytes to write in this element (0–255); the data word carries up to 4 bytes, values above 4 keep the legacy 4-byte chunk hand-off |
+| | `len_rx` | 15:8 | Bytes to read in this element (0–255); the PHY streams one record per 4-byte word and a terminal remainder record in the same transaction |
 | | `recover` | 16 | Run a bus recovery |
 | `status` | `tx_ready` | 0 | The TX FIFO accepts an element |
 | | `rx_ready` | 1 | A status element waits in the RX FIFO |
 | | `nack` | 8 | Transaction failed: NACK or bus error |
 | | `bus_error` | 9 | The bus misbehaved |
-| | `tx_unfinished` | 16 | 4 bytes written, the next element is expected |
-| | `rx_unfinished` | 17 | 4 bytes read, the next element is expected |
+| | `tx_unfinished` | 16 | A 4-byte TX chunk record was returned, the next TX element is expected |
+| | `rx_unfinished` | 17 | Intermediate RX word record; more records of the same accepted transaction follow, the terminal record clears it |
 
 ## One transaction step by step {#master-transaction}
 
@@ -86,8 +86,10 @@ of the next transaction. In the middle of a long transfer it blocks with SCL hel
 With `clock_domain` other than `sys`, the crossbar FIFOs add 32 entries in each direction
 ([Clock domain](#arch-clock-domain)).
 
-With the default depths of 1, software alternates: one `rxtx` write, one status element read. A
-long transfer is the same loop, one chunk per iteration ([Long transfers](#master-long)).
+With the default depths of 1, software alternates: one `rxtx` write, then one or more status
+reads for a long read (one record per 4-byte word plus the terminal record). A short access
+is still one write and one status read. A long write over 4 bytes keeps the chunk loop, one
+element per chunk ([Long transfers](#master-long)).
 
 Deeper FIFOs let software queue several elements and read the status elements later, which saves
 polling round trips over a slow bridge. Software reads every status element all the same, in order.
@@ -95,20 +97,47 @@ LiteX-M2SDR, which programs a clock generator from gateware, uses depths of 8.
 
 ## Long transfers {#master-long}
 
-A transfer of more than 4 bytes is a series of `rxtx` writes in one transaction, as described in
-[Long transfers in chunks](#arch-chunks). For a 6-byte write, software writes `settings` with
-`len_tx = 5` and the first 4 bytes to `rxtx`.
+A read longer than the 4-byte `rxtx` word is one element carrying the full `len_rx`
+(0–255). The PHY runs the whole wire access — an optional write prefix, the repeated START
+when the direction changes, and all the read bytes — as one accepted transaction and streams
+one status element per completed 4-byte word:
 
-It then reads the status element, which has
-`tx_unfinished` set, writes `settings` with `len_tx = 2` and the last 2 bytes.
+- Each intermediate record contains four received bytes (first byte in the most
+  significant lane) and has `rx_unfinished` set.
+- The terminal record contains the last 1–4 bytes packed in the low lanes and has
+  `rx_unfinished` clear; its `nack`/`bus_error` fields report the real outcome of the
+  transaction (the master's own NACK of the final read byte is normal and does not set
+  `nack`).
 
-For a long read, each status element with `rx_unfinished` set returns 4 bytes. Software answers
-it with one more `rxtx` write whose `len_rx` is the number of bytes left, or 5 to 7 when more than
-4 remain. [Integration](#integ-baremetal) gives a C function that handles any length.
+Software drains the records in order: poll `rx_ready`, read `status` (the flags describe the
+FIFO head), then read `rxtx` to pop the record, repeating until `rx_unfinished` is clear.
+The bare-metal [integration example](#integ-baremetal) does this in `i2c_rx_drain()` and the
+simulation helper `master_drain()` in `test/i2c_target.py` drives the same loop.
 
-Between two chunks the bus is held, with SCL low, until software writes `rxtx`. Keep the CPU busy
-on the transfer until it ends: an interrupt routine or a task switch in between stretches the
-bus for every device on it.
+Flow control is bounded by the configured RX FIFO depth
+(`i2c_master_rx_fifo_depth`): if software stops draining and the FIFO fills, the PHY holds
+SCL low at the next word boundary (the clock generator is frozen in its low phase, so the
+bit timing is preserved) until a record is popped. Records already buffered stay readable;
+when draining resumes, the remaining bytes continue in the same order on the same wire
+transaction — there is no new START and no new command element. The buffer footprint is the
+configured FIFO capacity; it does not grow with the requested length.
+
+A following `rxtx` write is a **new** element and therefore a new wire transaction with its
+own START/address. Because the PHY only accepts the next element after the current
+transaction reaches its end, a short read queued after a long combined access can never
+receive the long access's tail word; equal byte values in the two transactions still have
+their own records and wire events. With deeper TX FIFOs several non-conflicting elements can
+be queued within the configured capacity.
+
+The legacy chunked write path is unchanged for writes over 4 bytes: the first element
+announces `len_tx = 5` (four bytes and more), returns a record with `tx_unfinished` set and
+holds SCL low until the next `rxtx` write carries the remaining bytes (see
+[Long transfers in chunks](#arch-chunks)). Short reads (1–4 bytes) and pure writes keep
+their single-element semantics and completion meaning.
+
+For a 6-byte write, the software loop is still: write `settings` with `len_tx = 5` and the
+first 4 bytes to `rxtx`, read the status with `tx_unfinished` set, then write `settings`
+with `len_tx = 2` and the last 2 bytes.
 
 ## Interrupt {#master-irq}
 

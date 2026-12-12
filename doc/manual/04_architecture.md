@@ -20,8 +20,8 @@ you connect your own gateware to the core. The I2C bus itself is explained in
 | Top-level class | `LiteI2C` (`litei2c/__init__.py`) |
 | Parts | PHY, crossbar, optional register master |
 | Role on the bus | Controller only, 7-bit addresses, one controller per bus |
-| Unit of work | One element: a whole transaction, or a chunk of up to 4 bytes of it |
-| Answer | One status element per element: returned bytes and error flags |
+| Unit of work | One element describes a whole access (prefix write, optional repeated-start read); long reads stream several status records, long writes use 4-byte chunk elements |
+| Answer | One status record per 4-byte read word plus a terminal record; one status per write/chunk element, with error flags |
 | Speeds | 100 kHz, 400 kHz, 1 MHz, chosen by a register |
 | Clock | Registers in `sys`; PHY in `clock_domain` (`sys` by default), SCL divisors from `sys_clk_freq` |
 | Software access | Master registers (`with_master=True`, default) |
@@ -68,21 +68,21 @@ element.](arch_element.svg)
 
 | Field | Bits | Meaning |
 |-------------------|-----:|---------------------------------------------------------------|
-| `data` | 32 | Bytes to write, in the low `len_tx` bytes |
+| `data` | 32 | Bytes to write, in the low `len_tx` bytes (up to 4 per element) |
 | `addr` | 7 | 7-bit target address, without the R/W bit |
-| `len_tx` | 3 | Bytes to write: 0 to 4; 5 to 7 means 4 bytes now and more to come |
-| `len_rx` | 3 | Bytes to read: 0 to 4; 5 to 7 means 4 bytes now and more to come |
+| `len_tx` | 8 | Bytes to write in this element (0–255); 5 or more with 4 data bytes requests the legacy TX chunk hand-off |
+| `len_rx` | 8 | Bytes to read in this element (0–255); the PHY streams one record per 4-byte word and a terminal remainder record in the same transaction |
 | `recover` | 1 | Run a bus recovery instead of a transaction |
 
 The status element answers with the fields below.
 
 | Field | Bits | Meaning |
 |-------------------|-----:|---------------------------------------------------------------|
-| `data` | 32 | Bytes read, in the low bytes; not meaningful after a write |
-| `nack` | 1 | The transaction failed: a NACK or a bus error |
+| `data` | 32 | Received word: up to 4 bytes, first received in the highest lane; the terminal record packs a short remainder in the low lanes; not meaningful after a write |
+| `nack` | 1 | The transaction failed: a NACK of the address or a transmitted byte (the master's normal NACK of the final read byte is not an error) |
 | `bus_error` | 1 | The bus misbehaved: not free, stretch timeout, arbitration lost |
-| `unfinished_tx` | 1 | 4 bytes written, the PHY waits for the next element |
-| `unfinished_rx` | 1 | 4 bytes read, the PHY waits for the next element |
+| `unfinished_tx` | 1 | A 4-byte TX chunk record: the PHY waits for the next TX element |
+| `unfinished_rx` | 1 | An intermediate RX word record: more records of the same transaction follow; the terminal record clears it |
 
 The two lengths decide the shape of the transaction. The table below lists the four shapes; the
 PHY chooses the R/W bit of the address byte from them.
@@ -108,31 +108,42 @@ A read returns the bytes in the low bytes of `data`, the first byte received in 
 them: three bytes `0xa1`, `0xb2`, `0xc3` come back as `0x00a1b2c3`. A one-byte register pointer
 followed by one value byte is therefore written as `(reg << 8) | value`.
 
-## Long transfers in chunks {#arch-chunks}
+## Long transfers: streamed reads and chunked writes {#arch-chunks}
 
-An element carries at most 4 bytes in each direction, so a longer transfer is split into chunks
-inside one I2C transaction. A length of 5 to 7 tells the PHY that more bytes follow. The PHY
-moves 4 bytes, returns a status element with an unfinished flag set, and holds SCL low until the
-next element arrives.
+An element carries at most 4 data bytes in its 32-bit `data` word, while the length fields
+count the whole access (up to 255). The two directions use different long-transfer mechanisms.
 
-Holding SCL low is legal on I2C: the target simply waits for the next clock. The figure below
-shows a 6-byte write, a register pointer and 5 data bytes, as the simulation of
-[Getting started](#getting-started) runs it.
+**Long reads stream records inside one transaction.** A read of `len_rx` bytes is one element;
+the PHY clocks all bytes of the read (ACKing every byte but the last, which it NACKs) and emits
+one status record per completed 4-byte word. Each intermediate record has `unfinished_rx` set;
+the terminal record carries the remaining 1–4 bytes in the low lanes and clears the flag. The
+records cross the RX FIFO (and, in another clock domain, the crossbar CDC FIFO) in order. If the
+RX stream cannot accept a record because software has not drained the configured FIFO, the PHY
+holds SCL low at the word boundary and freezes the clock phase until room appears; buffered
+records stay readable. No new element, START or repeated START is involved between records, so
+every record belongs to the one accepted target access and a later short read can never inherit
+the previous access's tail.
+
+**Long writes still use chunk elements.** A write longer than 4 bytes is split into elements:
+the first announces `len_tx = 5` (four bytes now and more to come); the PHY moves 4 bytes,
+returns a status record with `unfinished_tx` set and holds SCL low until the next element
+arrives with the remaining bytes. The figure below shows a 6-byte write in two chunks.
 
 ![A 6-byte write in two chunks. Look at the grey cell: between the two elements the PHY keeps
 SCL low, so the transaction continues with 0xdd without a new START. Software writes settings and
 rxtx for each chunk; "pop" means reading status, then rxtx, after each status
 element.](arch_chunks.svg)
 
-Each chunk counts its bytes again from 0: the second element of the figure has `len_tx = 2`. The
-last element of a long write may also carry a `len_rx`, which turns the transaction into a
-write-then-read.
+Each TX chunk counts its bytes again from 0: the second element of the figure has `len_tx = 2`.
+The last element of a long write may also carry a full `len_rx`, which turns the transaction into
+a write-then-read whose read side streams the records described above.
 
-A long read is a series of chunks too: 4 bytes with `unfinished_rx` set, then the
-rest, the last byte being the one the PHY NACKs.
-
-The user must send the next element after a status element with an unfinished flag. Until it
-does, SCL stays low and the bus is blocked for every device on it.
+For a write-then-read with a prefix of at most four bytes (the usual two-byte register pointer),
+a single element carries both `len_tx` and the full `len_rx`: the PHY sends the prefix, issues
+the repeated START, and streams the whole long read. The simulation suite
+(`test/test_multibyte_combined.py`) checks the exact wire events, record ordering and
+attribution for lengths below four, at four, and at multiples of four, together with pauses,
+clock stretching, NACKed prefixes and FIFO depths.
 
 ## Sharing the bus {#arch-crossbar}
 

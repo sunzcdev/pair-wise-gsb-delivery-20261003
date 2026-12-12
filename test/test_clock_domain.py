@@ -12,7 +12,7 @@ from litex.gen import *
 
 from litei2c import LiteI2C
 
-from i2c_target import I2CPads, I2CTarget, master_transfer
+from i2c_target import I2CPads, I2CTarget, master_drain
 
 # LiteI2C with the PHY in its own clock domain -----------------------------------------------------
 
@@ -30,7 +30,7 @@ class TestLiteI2CClockDomain(unittest.TestCase):
         pads     = I2CPads()
         dut      = _DUT(pads, i2c_clk_freq)
         target   = I2CTarget(pads) # Runs in the i2c clock domain: cycles are i2c clock cycles.
-        statuses = []
+        records  = []
         elements = [
             dict(addr=0x50, data=0x00010203, len_tx=5),
             dict(addr=0x50, data=0x0405,     len_tx=2),
@@ -39,22 +39,27 @@ class TestLiteI2CClockDomain(unittest.TestCase):
         ]
         run_simulation(dut,
             generators = {
-                "sys" : [master_transfer(dut.i2c.master, elements, statuses)],
+                "sys" : [master_drain(dut.i2c.master, elements, records)],
                 "i2c" : [target.generator()],
             },
             clocks = {"sys": 10, "i2c": 14},
         )
-        # Transfers.
+        # Transfers: the long read is one element streaming two records (02..05 then f6);
+        # the final len_rx=2 is an independent read of 07 18.
         self.assertEqual(target.event_names(), [
             "START", "ADDR 0x50 W"] + ["WR 0x%02x" % i for i in range(6)] + ["STOP",
             "START", "ADDR 0x50 W", "WR 0x01", "START", "ADDR 0x50 R",
-            "RD 0x02 ACK", "RD 0x03 ACK", "RD 0x04 ACK", "RD 0x05 ACK", "RD 0xf6 ACK", "RD 0x07 NACK",
-            "STOP"])
-        self.assertEqual([(s["data"], s["nack"], s["unfinished_tx"], s["unfinished_rx"]) for s in statuses], [
-            (0x00000000, 0, 1, 0),
-            (0x00000000, 0, 0, 0),
-            (0x02030405, 0, 0, 1),
-            (0x0000f607, 0, 0, 0),
+            "RD 0x02 ACK", "RD 0x03 ACK", "RD 0x04 ACK", "RD 0x05 ACK", "RD 0xf6 NACK",
+            "STOP",
+            "START", "ADDR 0x50 R", "RD 0x07 ACK", "RD 0x18 NACK", "STOP"])
+        self.assertEqual([
+            (ti, r["data"], r["nack"], r["unfinished_tx"], r["unfinished_rx"])
+            for ti, r in records], [
+            (0, 0x00000000, 0, 1, 0),
+            (1, 0x00000000, 0, 0, 0),
+            (2, 0x02030405, 0, 0, 1),
+            (2, 0x000000f6, 0, 0, 0),
+            (3, 0x00000718, 0, 0, 0),
         ])
         # SCL period in i2c clock cycles: 4 x 10 (100 kHz at 4 MHz) + SCL rise seen 1 cycle later.
         rises  = [c for (c, scl, _), (_, pscl, _) in zip(target.trace[1:], target.trace) if scl and not pscl]

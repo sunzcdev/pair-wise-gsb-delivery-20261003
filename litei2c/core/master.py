@@ -50,8 +50,8 @@ class LiteI2CMaster(LiteXModule):
 
         self._active = CSRStorage()
         self._settings = CSRStorage(fields=[
-            CSRField("len_tx",   size=3, offset=0,  description="I2C tx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be transmitted."),
-            CSRField("len_rx",   size=3, offset=8,  description="I2C rx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be received."),
+            CSRField("len_tx",   size=8, offset=0,  description="I2C tx Xfer length (in bytes) of this element (0..255). Up to 4 bytes are carried by rxtx; values greater than 4 use the legacy 4-byte chunk hand-off through another element."),
+            CSRField("len_rx",   size=8, offset=8,  description="I2C rx Xfer length (in bytes) of this element (0..255). The PHY streams one status record per completed 4-byte word (rx_unfinished set) and a final record for the remainder (rx_unfinished clear), all within one wire transaction."),
             CSRField("recover",  size=1, offset=16, description="I2C recover bus. If set, the I2C bus will be recovered."),
         ], description="I2C transfer settings")
         self._addr = CSRStorage(self.source.addr.nbits)
@@ -61,8 +61,8 @@ class LiteI2CMaster(LiteXModule):
             CSRField("rx_ready", size=1, offset=1, description="RX FIFO is not empty."),
             CSRField("nack", size=1, offset=8, description="Transfer not acknowledged (address or data NACK), also set with bus_error."),
             CSRField("bus_error", size=1, offset=9, description="I2C bus error on transfer."),
-            CSRField("tx_unfinished", size=1, offset=16, description="Another tx transfer is expected."),
-            CSRField("rx_unfinished", size=1, offset=17, description="Another rx transfer is expected.")
+            CSRField("tx_unfinished", size=1, offset=16, description="A 4-byte TX chunk record was returned; another TX element is expected."),
+            CSRField("rx_unfinished", size=1, offset=17, description="Intermediate RX word record (4 bytes); more records of the same accepted transaction follow, ending with a record where this bit is clear.")
         ])
 
         # FIFOs.

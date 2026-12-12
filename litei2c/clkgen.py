@@ -64,6 +64,12 @@ class LiteI2CClkGen(LiteXModule):
 
     suppress : Signal(), in
         Disables the clock output.
+
+    hold : Signal(), in
+        Flow-control pause at a byte/word boundary: forces SCL low and freezes the phase
+        generator (counters and phase are retained) so that releasing it continues the
+        current bit timing instead of restarting the clock. Used by the PHY while a received
+        word record waits for room in the RX stream.
     """
     def __init__(self, pads, i2c_speed_mode, sys_clk_freq):
         self.tx         = tx         = Signal()
@@ -71,6 +77,7 @@ class LiteI2CClkGen(LiteXModule):
         self.en         = en         = Signal()
         self.keep_low   = keep_low   = Signal()
         self.suppress   = suppress   = Signal()
+        self.hold       = hold       = Signal()
         self.scl_i      = scl_i      = Signal(reset=1)
         self.timeout    = timeout    = Signal()
     
@@ -109,32 +116,38 @@ class LiteI2CClkGen(LiteXModule):
             ).Else(
                 stretch_cnt.eq(0),
             ),
-            If(en,
-                If(stretching & ~timeout,
-                    cnt.eq(0),
-                ).Elif((cnt < div) & ~timeout,
-                    cnt.eq(cnt+1),
-                ).Else(
-                    cnt.eq(0),
-                    clk.eq(sub_cnt[1]),
-                    If(sub_cnt < 3,
-                        sub_cnt.eq(sub_cnt+1),
+            # ``hold`` freezes the phase generator at a low phase and keeps SCL driven low;
+            # no counter/phase update happens while it is asserted.
+            If(~hold,
+                If(en,
+                    If(stretching & ~timeout,
+                        cnt.eq(0),
+                    ).Elif((cnt < div) & ~timeout,
+                        cnt.eq(cnt+1),
                     ).Else(
-                        sub_cnt.eq(0),
+                        cnt.eq(0),
+                        clk.eq(sub_cnt[1]),
+                        If(sub_cnt < 3,
+                            sub_cnt.eq(sub_cnt+1),
+                        ).Else(
+                            sub_cnt.eq(0),
+                        )
                     )
+                ).Else(
+                    clk.eq(~keep_low),
+                    cnt.eq(0),
+                    sub_cnt.eq(0),
                 )
-            ).Else(
-                clk.eq(~keep_low),
-                cnt.eq(0),
-                sub_cnt.eq(0),
-            )
+            ),
         ]
 
         # SCL drive handling
         self.scl_o  = Constant(0) # I2C uses Pull-ups, only drive low.
         self.scl_oe = Signal()
 
-        self.comb += self.scl_oe.eq(~clk & ~suppress) # Drive when scl is low and not suppressed.
+        # Drive when the generated clock is low, when suppressed phases release the line,
+        # or while a flow-control hold is asserted.
+        self.comb += self.scl_oe.eq((~clk & ~suppress) | hold)
 
         if not (hasattr(pads, "scl_o") and hasattr(pads, "scl_oe")):
             # Drive SCL through SDRSTristate.

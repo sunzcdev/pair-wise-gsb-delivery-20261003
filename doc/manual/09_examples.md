@@ -43,21 +43,32 @@ bytes returns the first byte in bits 15:8. The LiteX-M2SDR library packs its bur
 
 ## Long transfers {#ex-long}
 
-An element carries at most 4 bytes. A `len_tx` or `len_rx` of 5, 6 or 7 means "4 bytes now, more
-follow": the PHY transfers 4 bytes, returns a status with `tx_unfinished` or `rx_unfinished` set,
-and holds SCL low until the next element arrives. The next element continues the same transaction
-without a new START or address, and its length counts from 0 again
-([Architecture](#architecture)). `i2c_xfer()` splits any length this way.
+The length fields count the whole access (0–255) while the `data` word carries at most 4 bytes.
+A long **read** is one element with the full `len_rx`: the PHY clocks the whole read in one
+wire transaction and returns one status record per completed 4-byte word, with
+`rx_unfinished` set on every record but the terminal one. Software pops the records in order
+until the flag clears ([Architecture](#arch-chunks)); with a shallow RX FIFO the PHY holds SCL
+at a word boundary while records are unread, and resumes in order.
 
-A write of 9 bytes takes three elements, with `len_tx` 5, 5 and 1, and gives one transaction:
-`S 0x50+W A b0 A b1 A [...] b8 A P`. A read of 6 bytes takes two elements: the first writes the
-pointer and reads 4 bytes (`len_tx=1`, `len_rx=5`), the second reads the last 2 (`len_rx=2`). Its
-bus sequence is `S 0x50+W A reg A Sr 0x50+R A d0 A d1 A d2 A d3 A d4 A d5 N P`.
+A read of 6 bytes behind a one-byte pointer is therefore a single element
+(`len_tx=1`, `len_rx=6`) whose records are `d0..d3` (`rx_unfinished` set) and `d4 d5`
+(terminal, packed in the low lanes). Its bus sequence is
+`S 0x50+W A reg A Sr 0x50+R A d0 A d1 A d2 A d3 A d4 A d5 N P`. A two-byte register pointer
+works the same way with `len_tx=2` and `data = (reg_hi << 8) | reg_lo`, which is the
+`i2c_read_regs16()` helper.
 
-Software must wait for each status before it pushes the next element, as `i2c_xfer()` does. If the
-target NACKs a byte of a long write, the PHY ends the transaction with a STOP and consumes the
-current element: an element pushed after it would start a new transaction with the rest of the
-data. The LiteX-M2SDR burst write also checks that `tx_unfinished` matches what it expects.
+A long **write** still uses the legacy chunk elements: a `len_tx` above 4 with four data bytes
+means "4 bytes now, more follow"; the PHY transfers 4 bytes, returns a status with
+`tx_unfinished` set and holds SCL low until the next element continues the same transaction
+without a new START or address, its length counting from 0 again. A write of 9 bytes takes
+three elements with `len_tx` 5, 5 and 1 and gives one transaction:
+`S 0x50+W A b0 A b1 A [...] b8 A P`. `i2c_xfer()` implements both paths.
+
+Software drains RX records before it starts the next transaction; for the TX chunk loop it
+waits for each chunk status before pushing the next element. If the target NACKs a byte of a
+long write, the PHY ends the transaction with a STOP and consumes the current element: an
+element pushed after it would start a new transaction with the rest of the data. The
+LiteX-M2SDR burst write also checks that `tx_unfinished` matches what it expects.
 
 ## Bus recovery {#ex-recover}
 

@@ -137,10 +137,13 @@ EEPROMs work the same way with a memory address of one or two bytes.
 A transaction with an address byte and no data is an *address probe*: the ACK tells whether a
 target answers to that address. Bus scan commands probe every address in turn.
 
-In LiteI2C, one element of the core describes one transaction: the address, a number of bytes
-to write and a number of bytes to read, up to 4 each. Both zero is an address probe; both
-non-zero is a write-then-read. A longer transfer is split into chunks of 4 bytes, and the PHY
-holds SCL low between two chunks ([Architecture](#architecture)).
+In LiteI2C, one element of the core describes one access: the address, a number of bytes
+to write (the prefix) and a number of bytes to read, with the length fields counting up to
+255 and the data word carrying up to 4 bytes. Both zero is an address probe; both non-zero is
+a write-then-read. A long read streams one 4-byte status record per word inside the same
+transaction, holding SCL low at a word boundary only when the RX FIFO is full; a long write
+over 4 bytes is split into chunk elements, with the PHY holding SCL low between chunks
+([Architecture](#architecture)).
 
 ## Clock stretching {#primer-stretch}
 
@@ -250,5 +253,6 @@ checking) and an alert line. An SMBus device works on a plain I2C bus as long as
 never holds SCL low for longer than the timeout.
 
 In LiteI2C, the 25 ms clock stretching timeout matches the SMBus minimum, but the core has no
-other SMBus feature. The PHY holds SCL low between the chunks of a long transfer until the next
-chunk arrives, so software must keep up when it talks to an SMBus device.
+other SMBus feature. The PHY can hold SCL low at a read word boundary when software has not
+drained the RX records, and between the chunk elements of a long write until the next chunk
+arrives, so software must keep up when it talks to an SMBus device.

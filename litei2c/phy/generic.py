@@ -105,8 +105,8 @@ class LiteI2CPHYCore(LiteXModule):
         xfer_bus_error = Signal()
         self.comb += xfer_bus_error.eq(bus_error | timeout_error | arbitration_error | ~bus_free)
 
-        bytes_send = Signal(3)
-        bytes_recv = Signal(3)
+        bytes_send = Signal(8)
+        bytes_recv = Signal(8)
 
         tx_done = Signal()
 
@@ -455,13 +455,15 @@ class LiteI2CPHYCore(LiteXModule):
             clkgen.en.eq(1),
             sda_oe.eq(1),
             sda_o.eq(0),
-            
 
             If(clkgen.tx,
                 NextValue(sr_cnt, 0),
-                If(bytes_recv == 4,
-                   sink.ready.eq(1),
-                   NextState("RX-WAIT-SEND-STATUS"),
+                # RX-PRE-ACK only enters RX-ACK while bytes_recv < sink.len_rx, so a
+                # multiple of 4 here is a completed 4-byte word with more bytes of the same
+                # element still to come: emit it as an intermediate stream record and pause
+                # at the boundary if the RX stream is full. Otherwise clock the next byte.
+                If((bytes_recv & 0b11) == 0,
+                    NextState("RX-WORD"),
                 ).Else(
                     NextState("RX"),
                 ),
@@ -474,7 +476,7 @@ class LiteI2CPHYCore(LiteXModule):
             sda_oe.eq(1),
             sda_o.eq(1),
             arbitration_check.eq(1),
-            
+
 
             If(clkgen.tx,
                 NextState("STOP"),
@@ -484,25 +486,27 @@ class LiteI2CPHYCore(LiteXModule):
             ),
         )
 
-        fsm.act("RX-WAIT-SEND-STATUS",
-            # Generate Clk.
-            clkgen.en.eq(0),
-            clkgen.keep_low.eq(1),
+        # Intermediate 4-byte word record of the one accepted wire transaction. It is pushed
+        # into the RX stream (master RX FIFO / CDC) with ``unfinished_rx`` set. While the stream
+        # cannot accept it the clock generator is held low (``hold`` freezes the phase at the
+        # boundary); the records already buffered stay readable. On acceptance the word shift
+        # register is cleared and reception resumes inside the SAME transaction: no new START
+        # and no new command element, so every record keeps its true order and attribution and
+        # a following transaction can never inherit this tail.
+        fsm.act("RX-WORD",
+            # Generate Clk; the clock generator is held at the word boundary by the
+            # unconditional ``clkgen.hold`` driver below while this state is active.
+            clkgen.en.eq(1),
             source.data.eq(sr_in),
+            source.nack.eq(nack),
+            source.bus_error.eq(bus_error),
+            source.unfinished_tx.eq(0),
             source.unfinished_rx.eq(1),
-            source.valid.eq(1),
             source.last.eq(1),
+            source.valid.eq(1),
             If(source.ready,
-                NextState("RX-WAIT"),
-            )
-        )
-
-        fsm.act("RX-WAIT",
-            # Generate Clk.
-            clkgen.en.eq(0),
-            clkgen.keep_low.eq(1),
-            If(active & sink.valid,
-                NextState("PRE-RX"),
+                NextValue(sr_in, 0),
+                NextState("RX"),
             ),
         )
 
@@ -574,12 +578,16 @@ class LiteI2CPHYCore(LiteXModule):
         )
       
         fsm.act("SEND-STATUS-DATA",
-            # Send Data In to Core and return to WAIT when accepted.
+            # Send Data In to Core and return to WAIT when accepted. This is the terminal
+            # record of the element: all chunks/words of the transaction have been emitted
+            # (or the transfer failed/ended here), so both unfinished flags are clear.
             sda_oe.eq(1),
             sda_o.eq(1),
             source.data.eq(sr_in),
             source.nack.eq(nack),
             source.bus_error.eq(bus_error),
+            source.unfinished_tx.eq(0),
+            source.unfinished_rx.eq(0),
             source.valid.eq(1),
             source.last.eq(1),
             If(source.ready,
@@ -621,6 +629,12 @@ class LiteI2CPHYCore(LiteXModule):
 
         transfer_starting = Signal()
         self.comb += transfer_starting.eq(fsm.ongoing("WAIT-DATA") & active & sink.valid)
+
+        # Flow-control pause at an RX word boundary: a single complete combinational driver
+        # (no latch) that freezes the clock generator while the intermediate record is handed
+        # to the RX stream and the stream applies back-pressure.
+        self.comb += clkgen.hold.eq(fsm.ongoing("RX-WORD"))
+
         sync += If(transfer_starting,
             timeout_error.eq(0),
             arbitration_error.eq(0),

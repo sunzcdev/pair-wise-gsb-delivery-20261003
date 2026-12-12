@@ -61,13 +61,13 @@ board.](intro_soc.svg)
 |--------------------|------------------------------------------------------------------------|
 | Bus | One I2C bus per instance, LiteI2C as the only controller; open-drain SCL and SDA through `SDRTristate`, or split pads |
 | Speed | Standard-mode (100 kHz), Fast-mode (400 kHz) and Fast-mode Plus (1 MHz), selected at run time by a register; SCL derived from the PHY clock (`sys` by default) |
-| Transactions | 7-bit addresses; address probe, write, read and write-then-read with a repeated START; up to 4 bytes per element, longer transfers in chunks |
+| Transactions | 7-bit addresses; address probe, write, read and write-then-read with a repeated START; up to 4 bytes per data word; long reads stream ordered 4-byte records in one access, long writes use 4-byte chunks |
 | Robustness | Bus free check before START, clock stretching with a 25 ms timeout, arbitration loss detection with release of the bus, bus release check after STOP, bus recovery with ten clock pulses |
-| Status | One status element per element: NACK, bus error, chunk flags, received bytes |
+| Status | Ordered records: NACK, bus error, TX/RX unfinished markers and received words; one record per 4-byte read word plus a terminal record |
 | Master | Registers for software, TX and RX FIFOs of configurable depth, optional interrupt on received status |
 | Sharing | Crossbar between the master and gateware users, round-robin arbitration; PHY in its own clock domain as an option |
 | Integration | LiteX library through `add_i2c_master` |
-| Verification | Simulation tests in `test/`: PHY errors, transfers with a simulated target, bus timing, speed codes, clock domain |
+| Verification | Simulation tests in `test/`: PHY errors, transfers with a simulated target, the combined two-prefix long-read and attribution case, bus timing, speed codes, clock domain |
 
 ## Status {#intro-status}
 
@@ -80,7 +80,7 @@ part in simulation.
 | Writes | Address probe, writes of 1 to 4 bytes | Validated on hardware | Yes |
 | Long writes | Writes over 4 bytes, in chunks | Validated on hardware | Yes |
 | Reads | Reads and write-then-read, up to 4 bytes | Validated on hardware | Yes |
-| Long reads | Reads over 4 bytes, in chunks | In development | Yes |
+| Long reads | Reads over 4 bytes: ordered word records streamed in one access with bounded-FIFO back-pressure | In development (simulation covered) | Yes |
 | Standard-mode | Speed codes 0 and 3 (reserved), 100 kHz | Validated on hardware | Yes |
 | Fast-mode | Speed code 1, 384.6 kHz at most | Validated on hardware | Yes |
 | Fast-mode Plus | Speed code 2, 1 MHz | In development | Yes |

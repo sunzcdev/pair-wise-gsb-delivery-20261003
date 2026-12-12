@@ -46,14 +46,25 @@ class I2CTarget:
     stretch : int
         Clock cycles the target holds SCL low after each ACK/NACK bit (0: no clock stretching).
     """
-    def __init__(self, pads, addr=0x50, mem=None, stretch=0):
+    def __init__(self, pads, addr=0x50, mem=None, stretch=0, nack_write_at=None,
+                 stall_read_at=None, stall_read_cycles=1000000):
         self.pads    = pads
         self.addr    = addr
         self.mem     = list(mem) if mem is not None else [(0xa1 + 0x11*i) & 0xff for i in range(256)]
         self.stretch = stretch
+        # Fault injection for acceptance tests:
+        # nack_write_at: ordinal (0-based within the current W address phase) of a write byte
+        #                that the target NACKs (e.g. the second prefix byte).
+        # stall_read_at: completed read-byte ordinal after which the target holds SCL low for
+        #                stall_read_cycles cycles (a withheld/stalled remainder).
+        self.nack_write_at      = nack_write_at
+        self.stall_read_at      = stall_read_at
+        self.stall_read_cycles  = stall_read_cycles
         self.ptr     = 0
         self.events  = [] # (cycle, event).
         self.trace   = [] # (cycle, scl, sda) on each bus change.
+        self.wr_count = 0
+        self.rd_count = 0
 
     def event_names(self):
         return [e for _, e in self.events]
@@ -87,6 +98,8 @@ class I2CTarget:
             if prev_scl and scl and prev_sda and not sda:
                 self.events.append((cycle, "START"))
                 state, bit, byte, sda_drive = "addr", 0, 0, False
+                self.wr_count = 0
+                self.rd_count = 0
             elif prev_scl and scl and not prev_sda and sda:
                 self.events.append((cycle, "STOP"))
                 state, sda_drive = "idle", False
@@ -98,6 +111,7 @@ class I2CTarget:
                 elif state == "read":
                     ack = (sda == 0)
                     self.events.append((cycle, "RD 0x%02x %s" % (out, "ACK" if ack else "NACK")))
+                    self.rd_count += 1
                 bit += 1
 
             # SCL falling edge: update the target SDA driver.
@@ -119,12 +133,19 @@ class I2CTarget:
                         else:
                             self.mem[self.ptr] = byte
                             self.ptr = (self.ptr + 1) % len(self.mem)
-                        sda_drive = True
+                        # The target ACKs the write byte unless this ordinal is injected NACK.
+                        sda_drive = (self.nack_write_at != self.wr_count)
+                        self.wr_count += 1
                     else:
                         sda_drive = False # Release SDA for the controller ACK/NACK.
                 elif bit == 9:
                     bit, byte = 0, 0
                     scl_hold  = self.stretch
+                    if (state == "read" and ack and self.stall_read_at is not None and
+                            self.rd_count == self.stall_read_at):
+                        # The target withholds the remainder: keep SCL low for the injected
+                        # stall window (in addition to the regular per-frame stretch).
+                        scl_hold = max(scl_hold, self.stall_read_cycles)
                     sda_drive = False
                     load = False
                     if state == "addr":
@@ -227,5 +248,112 @@ def master_transfer(master, elements, statuses, timeout=200000):
         yield
     yield master._active.storage.eq(0)
     # Let the bus settle (STOP, bus free time).
+    for _ in range(256):
+        yield
+
+
+def master_drain(master, transactions, records, timeout=200000, drain_delay=0, initial_delay=0,
+                 settle=256):
+    """Run ``transactions`` through ``LiteI2CMaster`` registers and drain every RX record.
+
+    Unlike :func:`master_transfer` (one status read per element, matching the legacy
+    chunk-continuation driver), this helper models a driver for the streaming contract:
+    each transaction is one ``rxtx`` write (one element carrying the full lengths) and the
+    generator keeps reading status records until the terminal record
+    (``rx_unfinished == 0``) of that transaction. One dict per record is appended to
+    ``records`` as ``(transaction_index, record)``.
+
+    ``initial_delay`` cycles are waited after pushing a transaction before draining it, so
+    an RX FIFO depth of 1 lets the PHY reach its word-boundary flow-control pause while the
+    confirmed word stays readable. ``drain_delay`` cycles are waited after each intermediate
+    record pop.
+    """
+    status = master._status.fields
+    yield master._active.storage.eq(1)
+    yield
+    for ti, element in enumerate(transactions):
+        for name in ["len_tx", "len_rx", "recover"]:
+            yield getattr(master._settings.fields, name).eq(element.get(name, 0))
+        yield master._addr.storage.eq(element.get("addr", 0))
+        while not (yield status.tx_ready):
+            yield
+        yield master._rxtx.r.eq(element.get("data", 0))
+        yield master._rxtx.re.eq(1)
+        yield
+        yield master._rxtx.re.eq(0)
+        for _ in range(initial_delay):
+            yield
+        while True:
+            waited = 0
+            while not (yield status.rx_ready):
+                yield
+                waited += 1
+                if waited > timeout:
+                    raise TimeoutError("master_drain: no RX record for transaction %d" % ti)
+            record = dict(
+                data          = (yield master._rxtx.w),
+                nack          = (yield status.nack),
+                bus_error     = (yield status.bus_error),
+                unfinished_tx = (yield status.tx_unfinished),
+                unfinished_rx = (yield status.rx_unfinished),
+            )
+            records.append((ti, record))
+            # A read of rxtx pops the RX FIFO head (rd_stb alias ``we``).
+            yield master._rxtx.we.eq(1)
+            yield
+            yield master._rxtx.we.eq(0)
+            yield
+            if not record["unfinished_rx"]:
+                break
+            for _ in range(drain_delay):
+                yield
+    yield master._active.storage.eq(0)
+    for _ in range(settle):
+        yield
+
+
+def phy_stream(phy, elements, records, timeout=200000):
+    """Drive PHY stream ``elements`` (each a complete access) and collect its records.
+
+    The PHY holds ``source.valid`` until each record is accepted (``source.ready`` tied
+    high here). When the PHY asserts ``sink.ready`` at the end of the wire transfer the
+    element is popped and ``sink.valid`` is deasserted (so WAIT-DATA does not restart it);
+    collection continues until the terminal record (both unfinished flags clear) is seen.
+    Records are appended as ``(element_index, dict)``; intermediate RX words carry
+    ``unfinished_rx=1`` and the terminal record clears it.
+    """
+    yield phy.speed_mode.storage.eq(0)
+    for _ in range(4):
+        yield
+    yield phy.active.eq(1)
+    yield phy.source.ready.eq(1)
+    yield
+    for ei, element in enumerate(elements):
+        for name in ["data", "addr", "len_tx", "len_rx", "recover"]:
+            yield getattr(phy.sink, name).eq(element.get(name, 0))
+        yield phy.sink.valid.eq(1)
+        sink_accepted = False
+        got_terminal  = False
+        waited = 0
+        while not got_terminal:
+            yield
+            waited += 1
+            if waited > timeout:
+                raise TimeoutError("phy_stream: element %d did not finish" % ei)
+            if (yield phy.source.valid):
+                record = dict(
+                    data          = (yield phy.source.data),
+                    nack          = (yield phy.source.nack),
+                    bus_error     = (yield phy.source.bus_error),
+                    unfinished_tx = (yield phy.source.unfinished_tx),
+                    unfinished_rx = (yield phy.source.unfinished_rx),
+                )
+                records.append((ei, record))
+                if (not record["unfinished_tx"]) and (not record["unfinished_rx"]):
+                    got_terminal = True
+            if (not sink_accepted) and (yield phy.sink.ready):
+                sink_accepted = True
+                yield phy.sink.valid.eq(0)
+        yield
     for _ in range(256):
         yield

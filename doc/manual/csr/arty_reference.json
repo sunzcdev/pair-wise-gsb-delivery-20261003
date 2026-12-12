@@ -29,19 +29,19 @@
     "description": "I2C transfer settings",
     "fields": [
      {
-      "description": "I2C tx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be transmitted.",
+      "description": "I2C tx Xfer length (in bytes) of this element (0..255). Up to 4 bytes are carried by rxtx; values greater than 4 use the legacy 4-byte chunk hand-off through another element.",
       "name": "len_tx",
       "offset": 0,
       "reset": 0,
-      "size": 3,
+      "size": 8,
       "values": []
      },
      {
-      "description": "I2C rx Xfer length (in bytes). Set to a value greater than 4 to announce more data has to be received.",
+      "description": "I2C rx Xfer length (in bytes) of this element (0..255). The PHY streams one status record per completed 4-byte word (rx_unfinished set) and a final record for the remainder (rx_unfinished clear), all within one wire transaction.",
       "name": "len_rx",
       "offset": 8,
       "reset": 0,
-      "size": 3,
+      "size": 8,
       "values": []
      },
      {
@@ -113,7 +113,7 @@
       "values": []
      },
      {
-      "description": "Another tx transfer is expected.",
+      "description": "A 4-byte TX chunk record was returned; another TX element is expected.",
       "name": "tx_unfinished",
       "offset": 16,
       "reset": 0,
@@ -121,7 +121,7 @@
       "values": []
      },
      {
-      "description": "Another rx transfer is expected.",
+      "description": "Intermediate RX word record (4 bytes); more records of the same accepted transaction follow, ending with a record where this bit is clear.",
       "name": "rx_unfinished",
       "offset": 17,
       "reset": 0,

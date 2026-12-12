@@ -42,8 +42,10 @@ manual disagree, the code is right and the manual has a bug.
 - *Controller* and *target* are the I2C roles, as in the I2C specification. Code names keep
   the older words: the register frontend of LiteI2C is `LiteI2CMaster`, called *the master*.
 - *The core* is the `LiteI2C` wrapper; *the PHY* drives SCL and SDA and runs the transactions.
-- *An element* is one transaction, or one chunk of up to 4 bytes of a longer one, as the core
-  passes it to the PHY; *a status element* is the answer of the PHY to an element.
+- *An element* is the command the core passes to the PHY: one whole access (prefix write,
+  optional repeated-start read) for reads and short writes, or one 4-byte chunk of a longer
+  write; *a status record* is the PHY's answer — one per 4-byte read word plus a terminal
+  record, and one per write/chunk element.
 - A *board script* is a target script of LiteX-Boards (`litex_boards/targets/<board>.py`).
 - `<board>` stands for the name of a board script without its extension, such as
   `gmm7550_usb3`.

@@ -11,7 +11,7 @@ the chapter that explains it.
 | Arbitration | Resolution of two controllers that start together: the one that reads SDA low while releasing it has lost. See [I2C in a nutshell](#i2c-primer) |
 | Bus error | Status bit set when the bus is not free before a START or after a STOP, on a stretch timeout or on an arbitration loss (`bus_error`). See [The PHY](#phy) |
 | Bus recovery | START, ten SCL pulses with SDA released, then a repeated START and a STOP, sent to free a target that holds SDA low (`recover` bit). See [Examples](#examples) |
-| Chunk | Up to 4 bytes of a longer transaction, carried by one element whose length is 5 to 7. See [Architecture](#architecture) |
+| Chunk | Up to 4 bytes of a longer **write** carried by one element whose `len_tx` is above 4; the PHY parks with SCL low until the next chunk element. Long **reads** instead stream one status record per 4-byte word inside a single element. See [Architecture](#architecture) |
 | Clock stretching | A target holding SCL low to slow the controller down; LiteI2C waits up to 25 ms. See [The PHY](#phy) |
 | Controller | The device that drives SCL and starts transactions; LiteI2C is a controller only. The code says *master* |
 | Crossbar | `LiteI2CCrossbar`: shares the PHY between the register master and gateware ports, one at a time. See [Architecture](#architecture) |
